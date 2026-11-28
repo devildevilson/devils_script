@@ -11,11 +11,24 @@
 #include "devils_script/context.h"
 #include "devils_script/string-utils.hpp"
 
+// Compiler and public system entry points. Whole scripts and streamed rows both lower from
+// normalized prefix blocks into a typed command stream. Scope dispatch, overload resolution,
+// conversions and block combinators share a compile-time model of the operand stack.
+//
+// Overload candidates and streamed rows are transactional. Failed candidates keep their source
+// errors for diagnostics. Ranking favors conversions on results over conversions on arguments,
+// then uses the expected return type and arithmetic rank to resolve ties. Constant folding is
+// limited to literal expressions with built-in operators and follows runtime types and arithmetic.
+//
+// Codegen records description ranges, source positions and every encoded command-index field
+// needed by the optimizer. The container retains a deduplicated string pool. Peak operand,
+// argument, saved and list storage includes the relevant frames of any called script. In
+// particular, reserving the whole list subtree keeps live pipeline references valid across calls.
+
 namespace devils_script {
 
 namespace {
-// A compile error. raise_error throws it without a position; the innermost dispatch_node with a
-// source position stamps it on the way out, so the message names where the problem is.
+// The innermost dispatch_node with a position locates this error.
 class parse_rejected final : public std::runtime_error {
 public:
   explicit parse_rejected(const std::string& msg) : std::runtime_error(msg), reason(msg) {}
@@ -70,9 +83,7 @@ stack_element::view any_stack::view() const { return stack_element::view(_mem, t
 
 void context::create_lists(const script_container* scr) {
   lists.clear();
-  // Reserve the script's whole-subtree peak so nested `execute` list-frames (list_frame_enter) never
-  // reallocate ctx->lists mid-run — a list-pipeline callback holds a reference into this vector across
-  // any sub-script call, so a reallocation there would dangle it (crash on map/filter write-back).
+  // Reserve the subtree peak so nested calls preserve live list references.
   lists.reserve(std::max(scr->max_lists, scr->lists.size()));
   lists.resize(scr->lists.size());
 }
@@ -464,13 +475,10 @@ const system::command_data* system::resolve_function(parse_ctx* ctx, container* 
   std::optional<candidate_result> best;
   bool ambiguous = false;
   std::vector<std::string> errors;
-  // The candidate failure that got furthest into the source: when nothing fits, it is most likely the
-  // real problem (a misspelled name deep inside), so it leads the message.
+  // If all candidates fail, report the furthest error.
   std::optional<parse_rejected> furthest;
 
-  // An untyped scope (an argument whose type the script does not know) may be any scope: scoped
-  // candidates are tried as well, and the emitter commits the scope type it settles on. Only
-  // scope-less candidates used to be considered, which left the emitter's untyped-scope path dead.
+  // Try scoped candidates too. The winning one establishes the scope's type.
   const bool untyped_scope = type_is_element_view(current_scope);
   for (const auto& data : itr->second) {
     if (has_exact_scope) {
@@ -501,23 +509,14 @@ const system::command_data* system::resolve_function(parse_ctx* ctx, container* 
 
     try {
       const size_t count = std::invoke(data.init, e, block);
-      // Convert as late as possible: converting an argument costs more than converting the result.
-      // With equal weights `-7` in a floating-point block was a tie (int version: convert the result;
-      // double version: convert the argument) that the exact-return rule gave to the double version,
-      // so integer expressions in floating-point blocks were computed in double - unlike the README's
-      // "integers stay integers" and unlike the constant folder.
+      // Charge more for converting arguments to keep integer arithmetic intact.
       const int64_t cost = 2 * test_ctx.conversion_cost + return_conversion_cost;
       int64_t rank = 0;
       for (const auto arg_type : data.argument_types) {
         const auto arith = arithmetic_types.find(std::string(arg_type));
         rank += arith == arithmetic_types.end() ? 1000 : arith->second.priority;
       }
-      // `rank` prefers the narrower arithmetic type on a tie, which is the right default when every
-      // operand's type is known. It is the wrong one as soon as an operand is dynamically typed
-      // (`any_stack` out of value_or, a list element, a script argument): picking the narrow overload
-      // there does not just choose an implementation, it asserts a runtime type nothing established.
-      // So a candidate that already returns what this block expects wins the tie first - it needs no
-      // conversion and imposes nothing.
+      // Break ties on the expected return type before arithmetic rank.
       const bool exact_return = !type_is_void(ctx->expected_type) && data.return_type == ctx->expected_type;
       const auto better = [&] {
         if (cost != best->cost) return cost < best->cost;
@@ -555,9 +554,7 @@ const system::command_data* system::resolve_function(parse_ctx* ctx, container* 
     raise_error(std::format("Ambiguous overload for function '{}' in scope type '{}'", name, current_scope));
   }
 
-  // Active command blocks and token views refer to the caller's parser storage.
-  // Preserve its buffers when committing a candidate; copying them would free the
-  // original token allocation below and leave those views dangling.
+  // Retain parser buffers when committing a candidate to keep token views valid.
   best->ctx.rpn_ctx = std::move(ctx->rpn_ctx);
   best->ctx.script_ast_ctx = std::move(ctx->script_ast_ctx);
   best->ctx.script_ast_nodes = std::move(ctx->script_ast_nodes);
@@ -626,9 +623,7 @@ bool system::is_builtin_function(const std::string_view& name) const {
 }
 
 void system::reserve_from_hint(container* scr, const size_t block_count, const size_t token_bytes) const {
-  // ~one description node per block; cmds/locs run a bit higher (combinator folds, scope-chain
-  // erases, type conversions emit extra opcodes), so reserve ~1.5x. string_pool grows by at most
-  // the token-text bytes (the pool is deduplicated, so this is an upper bound).
+  // Reserve extra command and location slots for lowering and conversions.
   scr->block_descs.reserve(scr->block_descs.size() + block_count);
   const size_t cmd_hint = scr->cmds.size() + block_count + block_count / 2;
   scr->cmds.reserve(cmd_hint);
@@ -728,17 +723,14 @@ void system::setup_block_description(
   scr->block_descs[current_index].args_count = counter;
   scr->block_descs[current_index].cmd_start = cmd_start;
 
-  // Stamp source positions for any commands emitted by this node that are not yet covered.
-  // Children describe themselves first, so this fills only the node's own trailing commands;
-  // build_description_index pads any stragglers (e.g. the final pushreturn) afterwards.
+  // Children already own their locations. Stamp this node's trailing commands.
   const script_container::src_loc loc{ static_cast<uint32_t>(ctx->source_line), static_cast<uint32_t>(ctx->source_column) };
   if (scr->locs.size() < scr->cmds.size()) scr->locs.resize(scr->cmds.size(), loc);
 }
 
 namespace {
 
-// How a basic instruction affects the compile-time type-stack on push.
-// Most ops push a static type; a few push a type derived from the script's args/saved/stack.
+// The pushed type may be static or come from the current frame.
 enum class push_kind : uint8_t {
   none, b_bool, b_double, b_int64, b_string,
   root,           // scr->args[0].type   (pushroot)
@@ -748,9 +740,7 @@ enum class push_kind : uint8_t {
   thisarg, thisctx, thisctxlist,
 };
 
-// One row per basic instruction — the single source of truth for its stack effect & description.
-// safe/unsafe are the two execution function pointers (equal when the op has no unsafe variant);
-// safe == nullptr marks a basicf value that is NOT directly emittable (blocks/combinators).
+// The instruction table defines handlers and stack effects. A null handler marks a structural op.
 struct insn_info {
   function_t safe = nullptr;
   function_t unsafe = nullptr;
@@ -880,11 +870,7 @@ auto system::store_string(container* scr, const std::string_view& str) const -> 
   using sv_t = script_container::string_ref;
   if (str.empty()) return sv_t{ 0, 0 };
 
-  // The container keeps a single contiguous, deduplicated string pool (`scr->string_pool`). Reuse
-  // an existing byte range when the text already appears in the pool, otherwise append it; the
-  // result is always an (offset, size) reference into the pool.
-  // NOTE: dedup is a linear `find` per call (O(pool * str)); fine for typical scripts, but a
-  // hash index keyed by text -> offset would cut it to O(str) if it ever shows up in profiles.
+  // Reuse a matching byte range or append to the pool.
   if (!check_value(str.size(), packed_size_bit_size))
     raise_error(std::format("String '{}' size in script string cannot be packed in {} bits", str, packed_size_bit_size));
 
@@ -902,9 +888,7 @@ auto system::store_string(container* scr, const std::string_view& str) const -> 
 void system::compact_source_storage(container* scr) const {
   if (scr == nullptr) return;
 
-  // `store_string` builds `scr->string_pool` as a deduplicated, append-only pool, so every
-  // reference already points at the minimal set of live bytes — there is nothing to intern away.
-  // Just release the spare capacity left by reservation/append growth.
+  // Release the string pool's spare capacity.
   scr->string_pool.shrink_to_fit();
 }
 
@@ -956,10 +940,7 @@ size_t system::push_enum_literal(parse_ctx* ctx, container* scr, const std::stri
 
 namespace {
 
-// A folded compile-time constant. The three kinds are kept strictly apart: the emitted command
-// stream has no implicit conversion of its own, so the folder must not invent one either. Anything
-// that would need a conversion the compiler did not choose, or an overload the folder cannot see, is
-// left to normal codegen.
+// A constant retains its script type until codegen applies a conversion.
 struct const_value {
   enum class kind { boolean, integer, number };
   kind type;
@@ -975,21 +956,17 @@ struct const_value {
   bool is_integer() const noexcept { return type == kind::integer; }
   bool is_number() const noexcept { return type == kind::number; }
   bool is_numeric() const noexcept { return type != kind::boolean; }
-  // Mixed integer/floating operands make the compiler convert the integer side, so the folder reads
-  // the same value the emitted `convert<int64_t, double>` would have produced.
+  // Use the same widening conversion as runtime codegen.
   script_float_t as_float() const noexcept { return type == kind::integer ? script_float_t(i) : n; }
 };
 
-// Integer arithmetic wraps, matching rawaddi/rawsubi/rawmuli at runtime. Going through the unsigned
-// type keeps the fold itself free of the undefined behaviour it is modelling.
+// Use unsigned arithmetic to match runtime wrapping.
 using script_uint_t = std::make_unsigned_t<script_int_t>;
 script_int_t wrap_add(const script_int_t a, const script_int_t b) noexcept { return script_int_t(script_uint_t(a) + script_uint_t(b)); }
 script_int_t wrap_sub(const script_int_t a, const script_int_t b) noexcept { return script_int_t(script_uint_t(a) - script_uint_t(b)); }
 script_int_t wrap_mul(const script_int_t a, const script_int_t b) noexcept { return script_int_t(script_uint_t(a) * script_uint_t(b)); }
 
-// Evaluates a fully constant sub-expression, or nothing when it cannot be folded without changing
-// what the script would have done. Folding happens before overload resolution, so it is restricted
-// to built-in operators over literal bools, integers and doubles; every other case falls through.
+// Fold literal expressions over built-in operators before overload resolution.
 std::optional<const_value> try_eval_const(const system& sys, const system::command_block& block) {
   if (block.empty()) return std::nullopt;
 
@@ -997,8 +974,7 @@ std::optional<const_value> try_eval_const(const system& sys, const system::comma
   if (block.args_count() == 0 && block.size() == 1) {
     if (block.string_literal()) return std::nullopt;
     if (text::is_bool(name)) return const_value::boolean(text::as_bool(name));
-    // Same order as the literal lowering in dispatch_node: written without a fraction or an
-    // exponent means integer, and only then is it read as a double.
+    // Parse integers before floating-point literals, as in dispatch_node.
     script_int_t i = 0;
     switch (parse_integer_literal(name, i)) {
       case integer_literal::valid: return const_value::integer(i);
@@ -1009,8 +985,7 @@ std::optional<const_value> try_eval_const(const system& sys, const system::comma
     return std::nullopt;
   }
 
-  // A consumer overload registered under this name may compute something else entirely, or have
-  // effects. Only names owned exclusively by init_math()/init_basic_functions() are foldable.
+  // Leave names with consumer overloads to normal codegen.
   if (!sys.is_builtin_function(name)) return std::nullopt;
 
   std::vector<const_value> args;
@@ -1026,9 +1001,7 @@ std::optional<const_value> try_eval_const(const system& sys, const system::comma
   const bool all_integer = std::all_of(args.begin(), args.end(), [](const const_value& v) { return v.is_integer(); });
   const bool all_bool = std::all_of(args.begin(), args.end(), [](const const_value& v) { return v.is_bool(); });
 
-  // n-ary arithmetic blocks. The accumulator starts at the first operand rather than at 0/1 so the
-  // fold associates exactly like the emitted chain of ADD/MUL opcodes - a leading identity would
-  // turn `ADD = { -0.0 }` into +0.0.
+  // Start with the first operand to match runtime association and preserve signed zero.
   if (name == "ADD" || name == "MUL") {
     if (!all_numeric) return std::nullopt;
     const bool product = name == "MUL";
@@ -1127,9 +1100,7 @@ size_t system::dispatch_node(parse_ctx* ctx, container* scr, const command_block
 size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_block& block, const std::string_view& override_lvalue) const {
   if (block.empty()) return 0;
 
-  // Commands the enclosing node emitted so far are its own: stamp them with its position before this
-  // child takes over. They used to be stamped later by the first child to finish, so a failing scope
-  // call reported the position of the block nested in it.
+  // Locate the parent's commands before dispatching the child.
   if (scr->locs.size() < scr->cmds.size())
     scr->locs.resize(scr->cmds.size(), script_container::src_loc{ uint32_t(ctx->source_line), uint32_t(ctx->source_column) });
   // A synthetic block (the root, an implicit combinator) has no position of its own.
@@ -1141,12 +1112,7 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
 
   if (override_lvalue.empty()) {
     if (auto v = try_eval_const(*this, block)) {
-      // The constant stands in for a call whose result type the caller already checked, so it may
-      // only be emitted where a value of its own kind is what codegen would have produced. An integer
-      // in a floating-point block is the one crossing allowed: codegen would have emitted `pushint`
-      // and the registered integer -> floating-point conversion, the same static_cast. That
-      // conversion has a cost the overload resolver weighs, so the folded double pays it too; a free
-      // double changed which overload won (`2 % 0` picked the double `%` and returned NaN).
+      // Only fold into a compatible context, charging for any widening conversion.
       const auto int_to_float = v->is_integer() && !any_type_expected && type_is_floating_point(exp_t)
         ? find_conversion_path(utils::type_name<script_int_t>(), exp_t) : std::nullopt;
       const bool as_float = int_to_float.has_value();
@@ -1180,8 +1146,7 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
       return 1;
     }
 
-    // A synthetic block name as a leaf is a block with nothing in it: an empty script, `{}`, or the
-    // name written out. It used to become the string "__string_block", or a missing function.
+    // A bare synthetic name denotes an empty block.
     if (funcname == "__effect_block" || funcname == "__string_block" || funcname == "__object_block" || funcname == "__empty_lvalue") {
       if (!type_is_void(exp_t)) raise_error("An empty block produces no value");
       ctx->push<ignore_value>();
@@ -1195,11 +1160,7 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
       return 1;
     }
 
-    // A literal written without a fraction or an exponent is an integer, whatever the surrounding
-    // block happens to expect. Overload resolution and the registered int64 -> double conversion
-    // take it from there. Reading it as a double because the context is floating-point is what used
-    // to make `9007199254740992 == 9007199254740993` true. Nor does an integer that does not fit
-    // become a double; the AST builder normally rejects it first.
+    // Integer syntax stays integer, even in a floating-point context.
     script_int_t val = 0;
     const auto literal = parse_integer_literal(funcname, val);
     if (literal == integer_literal::out_of_range) raise_error(integer_literal_out_of_range_message(funcname));
@@ -1348,8 +1309,7 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
 
 size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& block, const basicf id) const {
   if (block.args_count() == 0 && block.size() == 1) {
-    // A leaf named after the combinator folding it is that combinator with nothing inside (a bare
-    // `AND`, an empty bool script). Dispatching it would resolve the same combinator again, forever.
+    // A bare combinator is empty. Redispatch would recurse.
     if (id != basicf::invalid && block.name() == to_string(id)) raise_error(std::format("'{}' produces no value", block.name()));
     return dispatch_node(ctx, scr, block);
   }
@@ -1422,8 +1382,7 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
       can_fall_through = has_condition || child.nullable();
     }
 
-    // No child produced a value: leave the same default a skipped `?=` leaves (false, 0, 0.0, or an
-    // invalid handle for an object) instead of nothing - the consumer used to read a missing operand.
+    // Use the skipped-clause default when no child yields a value.
     if (has_value && can_fall_through) {
       switch (nullable_guard_mode(result_type.empty() ? exp_t : result_type)) {
         case 1: push_basic_function(ctx, scr, basicf::pushbool, 0); ctx->pop(); break;
@@ -1560,9 +1519,7 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
     const size_t before_child = ctx->stack_types.size();
     dispatch_node(ctx, scr, child);
     if (curid == basicf::effect_block) {
-      // An effect child reports "no value" with an ignore_value placeholder. Leaving it in the model
-      // shifted every later absolute stack index (scopes, erase, switch slots) by one. Only the
-      // child's own placeholders go; anything below belongs to an enclosing block.
+      // Remove only this child's placeholders from the stack model.
       ctx->drop_ignore_above(before_child);
       continue;
     }
@@ -1584,15 +1541,11 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
     const size_t curarg = counter;
     counter += 1;
 
-    // The `sum`/`mul` fold opcodes work on floating point: in a floating-point block an integer
-    // operand, the first one included, is converted. It used to reach them unconverted, and only a
-    // folded literal (already a double) hid that.
+    // Convert every operand of a floating-point fold, including the first.
     if ((curid == basicf::ADD || curid == basicf::MUL) && ctx->is_integral() && type_is_floating_point(ctx->expected_type))
       setup_type_conversion<int64_t, double>(ctx, scr);
 
-    // A number never becomes a truth value on its own: every child of a boolean block is a bool.
-    // The first child used to reach the short-circuit jump unconverted, the later ones were
-    // silently converted.
+    // Require a bool for every operand that feeds a short-circuit jump.
     if ((boolean_and_block || boolean_or_block) && !ctx->is<bool>())
       raise_error(std::format("'{}' expects 'bool' children, but '{}' returns '{}'", to_string(curid), child.name(), ctx->top()));
 
@@ -1607,8 +1560,7 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
       setup_type_conversion<bool, double>(ctx, scr);
     }
 
-    // The fold opcode is a regular insn_table instruction: emit() is the single source of its
-    // stack effect (pops 2, pushes bool/double) + description + the cmds/descs consistency check.
+    // Use emit() for the fold instruction and its stack effect.
     const size_t op_index = e.emit(opcode, 0);
     if (boolean_and_block || boolean_or_block) e.mark(end, op_index); // andjump / orjump is itself a short-circuit site
     if (skip_child_used) e.bind(skip_child);
@@ -1622,13 +1574,10 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
 
 void system::configure_parser(tavl::parser& p) const {
   p.clear_operators();
-  // Every block, the root included, is data to tavl: a devils_script `{}` is a list of expressions,
-  // not an object of named rows, so tavl's row-naming rules do not apply. The AST builder gives the
-  // tokens their structure (calls, operators, operands) itself. The modes survive parser::clear().
+  // Treat all blocks as data so the script AST supplies their structure.
   constexpr auto data = tavl::parse_mode::data_driven;
   p.set_default_block_modes(data, data, data);
-  // structural call operators — not registered in mfuncs; lowest precedence, right-assoc.
-  // `abc = {...}` / `abc ?= {...}` lower than any math so the rhs expression binds first.
+  // Call operators are right-associative and bind below math.
   p.add_operator("=",  tavl::op_fixity::binary, 1, tavl::op_assoc::right);
   p.add_operator("?=", tavl::op_fixity::binary, 1, tavl::op_assoc::right);
 
@@ -1637,8 +1586,7 @@ void system::configure_parser(tavl::parser& p) const {
     const auto& cd = overloads.front();        // operator syntax metadata is shared by all overloads
     if (cd.type != command_data::ftype::operator_t) continue;
 
-    // `unary_plus`/`unary_minus` are rpn-only aliases (see convert()); the source symbol is +/-,
-    // distinguished from the binary form by tavl op_fixity instead of a separate name.
+    // TAVL distinguishes unary and binary +/- by fixity.
     std::string_view sym = name;
     if (name == "unary_minus") sym = "-";
     else if (name == "unary_plus") sym = "+";
@@ -1664,8 +1612,7 @@ void system::emit_command_name(parse_ctx* ctx, container* scr, const std::string
 }
 
 void system::finalize_resource_usage(parse_context& ctx, container& c) const {
-  // Own-frame peak is whatever push() observed; the saved frame is this script's declared slots plus
-  // the deepest saved frame any executed sub-script needs stacked on top (see container::max_saved).
+  // Saved slots peak at this frame plus the deepest callee subtree.
   c.max_stack = ctx.max_stack_depth;
   c.max_saved = c.saved.size() + ctx.max_child_saved;
   // Peak ctx->lists size = own lists + deepest nested execute list-frame; create_lists reserves it.
@@ -1675,16 +1622,13 @@ void system::finalize_resource_usage(parse_context& ctx, container& c) const {
     raise_error(std::format("Script '{}' needs a stack of {}, exceeding the limit of {}", c.get_name(), c.max_stack, ctx.max_stack_limit));
   if (c.max_saved > ctx.max_saved_limit)
     raise_error(std::format("Script '{}' needs {} saved-value slots, exceeding the limit of {}", c.get_name(), c.max_saved, ctx.max_saved_limit));
-  // The argument stack has a fixed size, so nested argument frames can be bounded here instead of
-  // overflowing at run time.
+  // Check the fixed argument stack bound at compile time.
   if (c.max_args > context::script_arguments_size)
     raise_error(std::format("Script '{}' needs {} argument slots with its executed scripts, exceeding the limit of {}", c.get_name(), c.max_args, context::script_arguments_size));
 }
 
 namespace {
-// What a streamed row may change, taken before the row so a rejected row leaves nothing behind.
-// The large vectors only grow inside a row and are truncated back; the small metadata tables and
-// the parse-time stack model are copied, since a row may also retype entries it did not add.
+// Rollback truncates append-only vectors and restores tables that can be retyped.
 struct row_checkpoint {
   size_t cmds, locs, block_descs, string_pool, data_slots, cmd_index_fields, dead_context_pushes;
   std::vector<script_container::argument_data> args, saved, lists;
@@ -1724,9 +1668,7 @@ std::tuple<tavl::event, tavl::error> system::parse(std::string_view name, tavl::
     try { error(ctx.script_ast_ctx.error_message); } catch (...) {}
     return {ev, err};
   }
-  // The root scope is pushed once by init() and stays on the stack for every row; it is closed only
-  // at the end of input. Closing it after each row left later rows without a root, at parse time and
-  // at run time.
+  // Keep the root scope open from init() through the last row.
   const size_t root_slots = ctx.root_type.empty() ? 0 : 1;
   const auto close_root = [&] {
     if (root_slots == 0 || ctx.scope_stack.size() != 1) return;
@@ -1742,9 +1684,7 @@ std::tuple<tavl::event, tavl::error> system::parse(std::string_view name, tavl::
 
   const row_checkpoint checkpoint(c, ctx);
 
-  // Reconstruct this batch's raw source into a local (padding keeps tavl spans at absolute
-  // offsets). It feeds normalize only; the container's `c.string_pool` is the compact token pool
-  // that `store_string` accumulates across calls, never the raw text.
+  // Pad temporary source to keep streamed token offsets absolute.
   const size_t released_size = p.released_offset();
   std::string raw_src(released_size, ' ');
   raw_src.append(p.live_source());
@@ -1790,13 +1730,13 @@ std::tuple<tavl::event, tavl::error> system::parse(std::string_view name, tavl::
 
     finalize_resource_usage(ctx, c);
     optimize_commands(ctx, c);
+    c.prepare_packet_kernels();
   } catch (const std::exception& ex) {
     checkpoint.restore(c, ctx);
     ctx.rpn_ctx.clear();
     ctx.script_ast_nodes.clear();
     ctx.warnings.clear();
-    // Keep this overload's established error-return contract even if the configured callback
-    // reports by throwing (as the default callback does).
+    // Return an error even if the reporting callback throws.
     try { error(ex.what()); } catch (...) {}
     return {ev, tavl::error{tavl::error_type::err_misplaced_operator, ev.token.span}};
   }
@@ -1880,8 +1820,7 @@ void system::parse_context::erase(const size_t index) {
   stack_types.erase(stack_types.begin() + index);
 }
 
-// An empty stack has no type: every `is<T>()`/`is_ignore()` check on it is simply false, instead of
-// reading past the vector (an empty script, a call that produced nothing).
+// Type queries return false for an empty stack.
 std::string_view system::parse_context::top() const { return stack_types.empty() ? std::string_view() : stack_types.back(); }
 
 }

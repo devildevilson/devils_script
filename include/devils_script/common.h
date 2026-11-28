@@ -12,15 +12,17 @@
 
 // Shared low-level types used by the compiler and runtime.
 //
-// The VM stores script values in fixed-size stack slots so compiled containers can pass
-// small trivially-copyable C++ values without allocations or RTTI. Type names are kept
-// next to values in the owning stacks/views rather than inside the raw slot itself. That
-// split is intentional: it keeps the command ABI compact while still allowing safe-mode
-// runtime type checks and description/introspection output.
+// The VM stores small trivially copyable values in fixed-size slots. Owning stacks and views
+// keep the type names separately so safe-mode checks and descriptions can recover the type
+// without adding RTTI or allocations to each slot.
 //
-// This header also defines the built-in opcode ids, validity detection for scope values,
-// and the small type-erased value wrappers used for `ctx:saved`, `ctx:arg`, iterators, and
-// description callbacks.
+// script_int_t and script_float_t define the language's numeric widths. DEVILS_SCRIPT_32BIT
+// changes the public value representation and must match between the library and its consumers.
+// CMake propagates the setting publicly. The 64-bit command argument can still hold packed
+// command indices in either build.
+//
+// This header also defines the built-in opcode IDs, scope validity checks and type-erased
+// value wrappers used for saved values, arguments, iterators and descriptions.
 
 namespace devils_script {
 namespace detail {
@@ -37,14 +39,6 @@ void store_stack_bytes(char* mem, const T& value) noexcept {
 }
 }
 
-// The width of the language's own numbers. Every integer a script computes with is `script_int_t`
-// and every floating-point value is `script_float_t`; nothing else in the library picks a width for
-// script data. Define DEVILS_SCRIPT_32BIT=1 for the whole build - it changes the layout of stack
-// values and the meaning of the public accessors, so a consumer must be compiled with the same
-// setting as the library (the CMake option propagates it PUBLIC).
-//
-// The `command::arg` field stays 64-bit either way: it carries command indices and packed index
-// pairs, not script data.
 #ifndef DEVILS_SCRIPT_32BIT
 #define DEVILS_SCRIPT_32BIT 0
 #endif
@@ -57,8 +51,7 @@ using script_int_t = int64_t;
 using script_float_t = double;
 #endif
 
-// The bit pattern of a script float, widened into a command argument and back. Going through the
-// unsigned type of the matching width keeps the round-trip exact in both configurations.
+// Round-trip the float bit pattern through an unsigned value of the same width.
 using script_float_bits_t = std::conditional_t<sizeof(script_float_t) == sizeof(int64_t), int64_t, int32_t>;
 using script_float_ubits_t = std::make_unsigned_t<script_float_bits_t>;
 
@@ -69,18 +62,13 @@ constexpr script_float_t unpack_float(const int64_t arg) noexcept {
   return std::bit_cast<script_float_t>(script_float_bits_t(script_float_ubits_t(uint64_t(arg))));
 }
 
-// A number literal written without a fraction or an exponent: decimal, or hexadecimal, octal or
-// binary behind a `0x` / `0o` / `0b` prefix (either case, as tavl lexes them). Such a literal is an
-// integer and has to fit `script_int_t`; `out_of_range` must never fall back to a floating-point
-// value.
-// Floating-point values are equal when they differ by less than this: `==`, `!=`, their constant
-// folding and `switch` all compare this way.
+// Floating-point equality, folding and switch share this tolerance.
 inline constexpr script_float_t float_equality_epsilon = script_float_t(0.000001);
 
-// What a skipped `?=` call leaves in a value context: 0 none (an invalid handle), 1 false,
-// 2 floating-point zero, 3 integer zero.
+// Skipped value: 0 invalid handle, 1 false, 2 float zero, 3 integer zero.
 int32_t nullable_guard_mode(const std::string_view expected_type) noexcept;
 
+// Parse decimal and 0x/0o/0b integers. Overflow remains an integer error.
 enum class integer_literal { none, valid, out_of_range };
 integer_literal parse_integer_literal(const std::string_view text, script_int_t& value) noexcept;
 std::string integer_literal_out_of_range_message(const std::string_view text);
@@ -162,8 +150,7 @@ constexpr std::string_view devils_script_version = DEVILS_SCRIPT_VERSION;
 
 
 
-// Any C++ integer a consumer registers becomes the language's integer type, any floating-point type
-// becomes the language's floating-point type. This is the single place the widths are applied.
+// Normalize registered C++ numbers to the script numeric widths.
 template <typename T>
 using final_stack_el_t = std::conditional_t<
   utils::is_void_v<T>, utils::void_t,
@@ -173,8 +160,7 @@ using final_stack_el_t = std::conditional_t<
       std::is_integral_v<T>, script_int_t,
       std::conditional_t<
         std::is_floating_point_v<T>, script_float_t,
-  // Pointee constness is ignored like in signature matching (see scope_type_name): a `const T*`
-  // value is the same stack type as `T*`, so runtime type checks agree with the parser.
+  // Ignore pointee constness for stack tags, matching scope signatures.
   std::conditional_t<
     std::is_pointer_v<std::remove_cvref_t<T>>, std::remove_cv_t<std::remove_pointer_t<std::remove_cvref_t<T>>>*,
   std::remove_cvref_t<T>
@@ -476,9 +462,7 @@ enum class basicf {
 
 std::string_view to_string(const basicf val) noexcept;
 basicf find_basicf(const std::string_view &str) noexcept;
-// Reverse lookup of a basic instruction by its execution function pointer (safe or unsafe
-// variant). Used by disassembly/description to recover an opcode name without storing it.
-// Returns basicf::invalid for user-function / conversion thunks that are not basic ops.
+// Identify safe or unsafe built-in handlers for disassembly. Return invalid for other thunks.
 basicf find_basicf_by_fp(function_t fp) noexcept;
 
 template <typename T1, typename T2> requires(is_typeless_v<T1> && is_typeless_v<T2>)

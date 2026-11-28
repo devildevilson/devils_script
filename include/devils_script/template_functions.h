@@ -177,9 +177,7 @@ void stack_push_result(context* ctx, const T& value) {
   }
 }
 
-// A call's scope argument is a slot within the running script's own frame. An `execute`d
-// sub-script's frame starts at ctx->frame_base, so every scope read below adds it; reading the
-// absolute slot used to hand the sub-script the caller's value.
+// Read the scope relative to the current operand frame.
 
 template <typename T, is_valid_t<T> vt>
 int64_t nullable_scope_guard(int64_t arg, context* ctx, const script_container*) {
@@ -217,9 +215,7 @@ int64_t invoke_mathfunc(int64_t val, context* ctx, const script_container* scr, 
   return -int64_t(COUNT) + 1;
 }
 
-// Reads the command name pushed on the stack top ahead of an effect call and removes it, leaving the
-// function's arguments back on top. Called at the start of every on_effect branch so the name reaches
-// the callback as an ordinary stack value (no command_names side table).
+// Pop the command name so the effect arguments are on top again.
 std::string_view take_command_name(context* ctx);
 
 template <size_t OFF, size_t COUNT, auto f, on_effect_t<decltype(f), scope_t<decltype(f)>> eff, size_t... I>

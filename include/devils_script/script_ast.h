@@ -8,30 +8,25 @@
 #include "tavl/tavl.h"
 #include "tavl/ext.h"
 
-// AST adapter between tavl and the devils_script semantic compiler.
+// AST adapter between TAVL and the devils_script semantic compiler.
 //
-// tavl owns tokenization, comments, string literal escaping, brackets, and operator
-// precedence. This layer turns tavl's event stream into the flat prefix `tavl::node`
-// layout consumed by `system::rpn_conversion_ctx::normalize`. The semantic compiler still
-// performs scope-path splitting, function lookup, type checking, and bytecode emission.
+// TAVL owns tokenization, comments, escaping and brackets, and supplies the operator table.
+// The AST builder applies precedence in a Pratt pass. It produces a flat prefix tree with
+// a synthetic object root whose children are the input rows. Each node stores the footprint
+// of its descendants. Normalization splits scope paths. The semantic compiler picks the
+// implicit root combinator from the result type, resolves types and emits commands.
 //
-// The important language distinction is that `=` and `?=` are call operators, not storage
-// assignment. Storage is expressed explicitly through builtins such as `ctx_save` and
-// `ctx_set`.
+// `=` and `?=` are right-associative call operators with the lowest precedence. Storage uses
+// builtins such as ctx_save and ctx_set. Braces always produce an object node, even around
+// one child. Juxtaposed calls f(...) and f{...} have an empty operator token. Infix calls and
+// math pairs keep their operator token.
+//
+// The streaming parser keeps incomplete rows so it can resume with more input. It reports
+// the first critical TAVL error or the AST error for the row, with text in error_message.
 
 namespace devils_script {
 
-// Builds the devils_script AST over tavl's event stream and returns ONE flat tavl::node tree
-// (prefix order: nodes[0] = root, descendants flat after it; node.child_count = footprint).
-// The root is a synthetic `object` node (empty token) whose children are the top-level rows; the
-// semantic pass assigns the root combinator (AND/ADD/effect/...) from the script's RETURN_T.
-//
-// Language model: `=` / `?=` are CALL operators (lowest precedence, right-assoc), not assignment —
-// `abc = {...}` == `abc(...)`. Math operators bind tighter and are parsed with a single Pratt pass.
-// `{}` is ALWAYS a block (object node), never unwrapped. A call `f(...)` / `f{...}` is a pair with
-// an EMPTY operator token; a `=`/`?=`/math pair carries its operator token. Scope paths `a.b:c`
-// arrive as one `unrecognized` token and are kept as a leaf (split later, at the semantic stage).
-//
+// State retained across chunks of a streamed row.
 struct script_ast_context {
   std::vector<tavl::event> events;
   tavl::error error;           // first critical tavl error of the current row, kept across resumes
@@ -42,17 +37,11 @@ struct script_ast_context {
   void clear();
 };
 
-// `p` must have its operators registered already (see system::configure_parser). Parses one row
-// from the current event stream and returns its terminal event (`row_end`, `eof`, or
-// `not_enought_data`). On `not_enought_data`, `ctx` keeps enough state to resume later.
-// The returned error is the row's first critical tavl error, or else a malformed expression found
-// while building it (a missing operand, a token after the expression); `ctx.error_message` holds
-// its text. tavl warnings are not reported. The parser must be configured with
-// system::configure_parser, which makes every block data to tavl.
+// Parse one row with a parser configured by system::configure_parser.
+// Return row_end, eof or not_enought_data, retaining state when more input is needed.
 std::tuple<tavl::event, tavl::error> make_script_ast(tavl::parser& p, script_ast_context& ctx, std::vector<tavl::node>& ast_nodes);
 
-// Whole-string helper kept for non-streaming callers. Throws std::runtime_error on the first
-// syntax error, judged as above.
+// Parse a whole string and throw on the first syntax error.
 std::vector<tavl::node> make_script_ast(tavl::parser& p, std::string_view src);
 
 }

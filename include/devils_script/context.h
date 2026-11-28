@@ -15,15 +15,17 @@
 
 // Mutable runtime state for executing a compiled container.
 //
-// `context` owns three typed stacks: the transient VM stack, saved script values, and script
-// arguments. Compiled script containers describe which saved/argument slots they use, while the
-// context stores the actual values. That separation allows one compiled container to be
-// reused with many contexts.
+// A context owns typed stacks for transient operands, saved values and arguments. A compiled
+// container declares which slots it uses and can be reused with many contexts. Safe operations
+// check slot type names before reads. Lists are created from the container via create_lists().
 //
-// Safe stack operations validate the stored type name before reading a slot. Unsafe-mode
-// commands use the raw operations for lower overhead after a script has already been parsed
-// and trusted. List storage is created from `container::lists` before execution through
-// `create_lists()`.
+// Nested execute calls reuse the context with frame offsets. Compiled indices address slots
+// relative to their frame, and the offsets are zero at top level. A callee's argument slots
+// survive its return so in/out bindings can read back the final values.
+//
+// The caller can size the operand and saved stacks from the container's compile-time peaks.
+// The argument stack keeps a fixed size. The context accepts any nonzero seed, which the
+// container can override with its parse seed.
 
 namespace devils_script {
 
@@ -33,8 +35,7 @@ namespace devils_script {
 
 struct context {
   static constexpr size_t script_arguments_size = 8;
-  // How deep `execute` may nest at run time. A script that executes itself through the resolver
-  // (directly or via others) recurses natively; without a bound that overflowed the C++ stack.
+  // Bound native recursion through execute.
   static constexpr size_t max_execute_depth = 128;
   static constexpr size_t stack_size = DEVILS_SCRIPT_DEFAULT_STACK_SIZE;
   static constexpr size_t local_vars_size = 16;
@@ -81,8 +82,7 @@ struct context {
 
     void erase();
     void erase(const int64_t index);
-    // Removes `count` slots starting at `index` in one shift. Equivalent to `count` descending
-    // `erase(index + count - 1) ... erase(index)` calls, which is what scope unwinding emits.
+    // Erase count slots starting at index with one shift.
     void erase_range(const int64_t index, const size_t count);
     void resize(const size_t size);
     stack_element element() const;
@@ -99,18 +99,12 @@ struct context {
   stack_t args_stack;
 
   uint64_t prng_state;
+  // Stable caller-defined stream key. Keep it across packet boundaries and worker changes.
+  uint64_t random_stream = 0;
   size_t current_index;
-  // Absolute index in `stack` where the currently-executing script's frame begins. Zero for a
-  // top-level script; set by the `execute` opcode so a sub-script's compiled (absolute, zero-based)
-  // stack indices — pushthis/pushprev/erase and the packed two-index ops — resolve relative to the
-  // live stack top instead of requiring the parent's stack to be copied aside.
+  // Base of the current operand frame.
   size_t frame_base;
-  // Base offsets for a sub-script's argument, saved-value and list frames (the same idea as
-  // frame_base, but for the fixed-size args_stack/saved_stack and the growable lists vector). A
-  // sub-script's compiled arg/saved/list indices are added to these so its frame sits above the
-  // caller's; all are zero at top level and set/restored by the `execute` opcode. Because arg slots
-  // are frame-local, a sub never clobbers the caller's arguments — no snapshot/restore is needed, and
-  // a sub-script's final argument values survive the call (read back by the in/out write-back opcodes).
+  // Bases of the current argument, saved-value and list frames.
   size_t arg_base;
   size_t saved_base;
   size_t list_base;
@@ -130,14 +124,10 @@ struct context {
 
   std::vector<std::vector<stack_element>> lists;
 
-  // Sizes the operand stack and the saved-value stack explicitly. Pick these from a script's
-  // parse-time `script_container::max_stack` / `max_saved` (or a nesting-class bucket). The argument
-  // stack stays at the fixed `script_arguments_size`. Any non-zero seed is valid; containers can
-  // override it with their own parse seed.
+  // Set the operand and saved stack capacities explicitly.
   context(const size_t stack_capacity, const size_t saved_capacity);
 
-  // Default sizes (DEVILS_SCRIPT_DEFAULT_STACK_SIZE / local_vars_size); the parse-time stack/saved
-  // limits in parse_context default to these too, so a default script fits a default context.
+  // Use the same default capacities as the compiler limits.
   context();
 
   template <typename T> requires(valid_stack_type<T>)

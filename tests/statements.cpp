@@ -171,44 +171,24 @@ TEST_CASE("Main lang statements") {
   }
 
   SUBCASE("chance") {
-    // The values depend on the system seed, the script's place in the system's parse sequence and the
-    // context seed.
-    { // context seed 2
-      ds::system sys;
-      sys.init_basic_functions();
-      sys.init_math();
-      const auto cont = sys.parse<bool, void>("script", script6);
-      ds::context ctx;
-      ctx.prng_state = 2;
-      cont.process(&ctx);
-      REQUIRE(ctx.is_return<bool>());
-      REQUIRE(ctx.get_return<bool>() == true);
-    }
-
-    { // different context seed 1
-      ds::system sys;
-      sys.init_basic_functions();
-      sys.init_math();
-      const auto cont = sys.parse<bool, void>("script", script6);
-      ds::context ctx;
-      ctx.prng_state = 1;
-      cont.process(&ctx);
-      REQUIRE(ctx.is_return<bool>());
-      REQUIRE(ctx.get_return<bool>() == false);
-    }
-
-    { // seed from system
+    for (const uint64_t seed : {1, 2}) {
       ds::system::options o;
-      o.seed = 2;
+      o.seed = seed;
       ds::system sys(o);
       sys.init_basic_functions();
       sys.init_math();
       const auto cont = sys.parse<bool, void>("script", script6);
       ds::context ctx;
-      ctx.prng_state = 1;   // false with the default system seed (above)
-      cont.process(&ctx);
-      REQUIRE(ctx.is_return<bool>());
-      REQUIRE(ctx.get_return<bool>() == true);
+      for (const uint64_t run_seed : {1, 2}) {
+        ctx.prng_state = run_seed;
+        for (uint64_t stream = 0; stream < 8; ++stream) {
+          ctx.random_stream = stream;
+          const bool expected = first_roll(cont, ctx) < 0.5;
+          cont.process(&ctx);
+          REQUIRE(ctx.is_return<bool>());
+          CHECK(ctx.get_return<bool>() == expected);
+        }
+      }
     }
   }
 
@@ -219,9 +199,11 @@ TEST_CASE("Main lang statements") {
     const auto cont = sys.parse<double, void>("script", script7);
     ds::context ctx;
     ctx.prng_state = 2;
+    const auto pick = first_roll(cont, ctx) * 6.0;
+    const double expected = pick <= 1.0 ? 3.0 : pick <= 3.0 ? 6.0 : 9.0;
     cont.process(&ctx);
     REQUIRE(ctx.is_return<double>());
-    REQUIRE(ctx.get_return<double>() == 6);
+    REQUIRE(ctx.get_return<double>() == expected);
   }
 
   SUBCASE("AND and OR short-circuit runtime calls") {

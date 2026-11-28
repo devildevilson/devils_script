@@ -1,13 +1,32 @@
 #include "devils_script/container.h"
 #include "devils_script/prng.h"
+#include "packet_block.h"
 
 #include <bit>
 #include <format>
 #include <algorithm>
+#include <exception>
 #include <string>
 #include "devils_script/context.h"
 #include <iostream>
 #include <utility>
+
+// Executes compiled scripts and implements description and disassembly.
+//
+// Root execution starts with an empty operand stack. Nested calls reuse the caller's context
+// with shifted frame bases, so the same entry check validates their available storage. A command
+// can change the program counter, and the dispatcher increments it after the handler returns.
+//
+// Independent batches group contexts by program counter. Prepared column regions retain
+// intermediate values until the exit, and individual kernels or ordinary instructions handle
+// the other commands. Each group's mask describes the contexts that reached it. Error reporting
+// still follows the input order, including when a later row reaches its failure first.
+//
+// Description walks a copy of the context and samples values at the command indices recorded
+// by the compiler. It evaluates arguments while skipping effects. Void iterator effects own
+// callback ranges that must also be skipped. Disassembly recovers names from the opcode table
+// and the innermost producing description node. The callback view runs a command range on the
+// caller's context and derives a reproducible roll stream for each invocation.
 
 namespace devils_script {
 namespace {
@@ -28,31 +47,157 @@ script_container::script_container() noexcept : prng_state(0x9e3779b97f4a7c15ULL
 
 container::container() noexcept = default;
 
-void script_container::process(context* ctx) const {
-  // Fail early (and with a clear message) when the context is too small for this script's parse-time
-  // peak usage, instead of overflowing mid-run with a bare "Stack overflow". The frame bases are zero
-  // at top level and bumped by `execute` for sub-scripts, so this also validates each nested frame.
-  if (ctx->frame_base + max_stack > ctx->stack._data.size())
-    error_at(ctx, std::format("context operand stack too small: needs {} slots at frame base {}, but the context provides only {}", max_stack, ctx->frame_base, ctx->stack._data.size()));
-  if (ctx->saved_base + max_saved > ctx->saved_stack._data.size())
-    error_at(ctx, std::format("context saved-value stack too small: needs {} slots at base {}, but the context provides only {}", max_saved, ctx->saved_base, ctx->saved_stack._data.size()));
-  if (!lists.empty() && ctx->list_base + lists.size() > ctx->lists.size())
-    error_at(ctx, std::format("context has {} lists at base {}, but the script uses {}; call create_lists() first", ctx->lists.size(), ctx->list_base, lists.size()));
+namespace {
+void prepare_execution(const script_container& script, context* ctx) {
+  // Check capacity against the current frame bases before running commands.
+  if (ctx->frame_base + script.max_stack > ctx->stack._data.size())
+    script.error_at(ctx, std::format("context operand stack too small: needs {} slots at frame base {}, but the context provides only {}", script.max_stack, ctx->frame_base, ctx->stack._data.size()));
+  if (ctx->saved_base + script.max_saved > ctx->saved_stack._data.size())
+    script.error_at(ctx, std::format("context saved-value stack too small: needs {} slots at base {}, but the context provides only {}", script.max_saved, ctx->saved_base, ctx->saved_stack._data.size()));
+  if (!script.lists.empty() && ctx->list_base + script.lists.size() > ctx->lists.size())
+    script.error_at(ctx, std::format("context has {} lists at base {}, but the script uses {}; call create_lists() first", ctx->lists.size(), ctx->list_base, script.lists.size()));
 
-  // A top-level run starts from the first command on an empty stack. Reusing a context without
-  // clear() used to resume at the previous run's index, on its leftover stack (after an exception,
-  // in the middle of the script). An `execute`d sub-script is entered with its own frame set up.
+  // Reset root frames at entry. Nested frames are already initialized by the caller.
   if (ctx->current_script == nullptr) {
     ctx->current_index = 0;
     ctx->stack.resize(0);
     ctx->callback_calls = 0;   // so a run repeated in the same frame repeats its rolls
   }
+}
 
+void execute_command(const script_container::command& cmd, context* ctx, const script_container* script) {
+  std::invoke(cmd.fp, cmd.arg, ctx, script);
+  // Jumps and callbacks assign current_index themselves, using the VM's target-minus-one convention.
+  ++ctx->current_index;
+}
+} // namespace
+
+void script_container::process(context* ctx) const {
+  prepare_execution(*this, ctx);
   current_script_guard guard(ctx, this);
-  for (; ctx->current_index < cmds.size(); ++ctx->current_index) {
-    const auto& cmd = cmds[ctx->current_index];
-    std::invoke(cmd.fp, cmd.arg, ctx, this);
+  while (ctx->current_index < cmds.size()) {
+    execute_command(cmds[ctx->current_index], ctx, this);
   }
+}
+
+void script_container::prepare_packet_kernels() {
+  std::vector<packet_instruction> prepared;
+  std::vector<const detail::column_fold*> folds(cmds.size());
+  for (size_t i = 0; i < cmds.size(); ++i) {
+    const auto scalar = cmds[i].fp;
+    const auto binding = detail::find_packet_binding(scalar);
+    if (binding.kernel) prepared.push_back({i, scalar, binding.kernel});
+    folds[i] = binding.fold;
+  }
+  auto blocks = detail::prepare_packet_blocks(*this, folds);
+  packet_instructions = std::move(prepared);
+  packet_blocks = std::move(blocks);
+}
+
+detail::packet_kernel script_container::packet_kernel_at(const size_t index) const noexcept {
+  if (index >= cmds.size()) return nullptr;
+  const auto it = std::lower_bound(packet_instructions.begin(), packet_instructions.end(), index,
+    [](const packet_instruction& entry, const size_t pc) { return entry.index < pc; });
+  if (it == packet_instructions.end() || it->index != index || it->scalar != cmds[index].fp) return nullptr;
+  return it->kernel;
+}
+
+bool script_container::has_packet_kernel(const size_t index) const noexcept {
+  return packet_kernel_at(index) != nullptr;
+}
+
+bool script_container::has_packet_block(const size_t index) const noexcept {
+  return detail::find_packet_block(packet_blocks.get(), *this, index) != nullptr;
+}
+
+void script_container::process_batch(std::span<context* const> contexts, const batch_order order) const {
+  for (const auto* ctx : contexts) {
+    if (ctx == nullptr || ctx->current_script != nullptr) {
+      throw std::invalid_argument("process_batch requires non-null, inactive root contexts");
+    }
+  }
+  if (order == batch_order::ordered || contexts.size() <= 1) {
+    for (auto* ctx : contexts) {
+      process(ctx);
+    }
+    return;
+  }
+  if (contexts.size() > max_independent_batch_size) {
+    throw std::invalid_argument(std::format("independent packet has {} contexts, limit is {}", contexts.size(), max_independent_batch_size));
+  }
+  std::array<context*, max_independent_batch_size> sorted;
+  std::copy(contexts.begin(), contexts.end(), sorted.begin());
+  const auto end = sorted.begin() + contexts.size();
+  std::sort(sorted.begin(), end, std::less<context*>{});
+  if (std::adjacent_find(sorted.begin(), end) != end) {
+    throw std::invalid_argument("independent packet requires a distinct context for every lane");
+  }
+
+  struct root_frames {
+    std::span<context* const> contexts;
+    size_t count = 0;
+    ~root_frames() {
+      for (auto* ctx : contexts.first(count)) {
+        ctx->current_script = nullptr;
+      }
+    }
+  } frames{contexts};
+
+  std::exception_ptr failure;
+  for (auto* ctx : contexts) {
+    try {
+      prepare_execution(*this, ctx);
+      ctx->current_script = this;
+      ++frames.count;
+    } catch (...) {
+      failure = std::current_exception();
+      break;
+    }
+  }
+
+  // Schedule the contexts at the lowest pending program counter.
+  auto active = contexts.first(frames.count);
+  for (;;) {
+    size_t next = cmds.size();
+    detail::packet_mask ready;
+    for (size_t lane = 0; lane < active.size(); ++lane) {
+      const auto pc = active[lane]->current_index;
+      if (pc < next) {
+        next = pc;
+        ready.reset();
+      }
+      if (pc == next && pc < cmds.size()) {
+        ready.set(lane);
+      }
+    }
+    if (ready.none()) break;
+    if (ready.count() > 1) {
+      if (const auto* block = detail::find_packet_block(packet_blocks.get(), *this, next)) {
+        if (detail::run_packet_block(*block, *this, active, ready)) continue;
+      }
+      if (const auto kernel = packet_kernel_at(next)) {
+        auto result = kernel(*this, next, active, ready);
+        if (result.error) {
+          failure = std::move(result.error);
+          active = active.first(result.lane);
+        }
+        continue;
+      }
+    }
+    const auto& cmd = cmds[next];
+    for (size_t lane = 0; lane < active.size(); ++lane) {
+      if (!ready.test(lane)) continue;
+      try {
+        execute_command(cmd, active[lane], this);
+      } catch (...) {
+        // Finish lower-index rows before reporting the first input-order error.
+        failure = std::current_exception();
+        active = active.first(lane);
+        break;
+      }
+    }
+  }
+  if (failure) std::rethrow_exception(failure);
 }
 
 void script_container::shrink_to_fit() {
@@ -63,6 +208,7 @@ void script_container::shrink_to_fit() {
   lists.shrink_to_fit();
   types.shrink_to_fit();
   conversions.shrink_to_fit();
+  packet_instructions.shrink_to_fit();
   string_pool.shrink_to_fit();
 }
 
@@ -102,13 +248,10 @@ void container::make_table(context* ctx, node_view& viewer) const {
 }
 
 void container::build_description_index() {
-  // Pad source locations for any commands not stamped during emission (e.g. the trailing
-  // pushreturn or internal control-flow jumps emitted outside a described node).
+  // Give unstamped instructions a source-location entry.
   if (locs.size() < cmds.size()) locs.resize(cmds.size(), src_loc{ 0, 0 });
 
-  // Link each command to the innermost description node whose command range [cmd_start, cmd_index]
-  // encloses it. This recovers the command's opcode/function name (the construct that produced it)
-  // for both result commands and intermediate ones (e.g. scope-chain calls, unlimited-fold ops).
+  // Find the innermost description node enclosing each command.
   cmd_node.assign(cmds.size(), SIZE_MAX);
   std::vector<size_t> best_span(cmds.size(), SIZE_MAX);
   for (size_t node = 0; node < block_descs.size(); ++node) {
@@ -157,16 +300,13 @@ void container::describe(context* ctx, const description_callback_t& fn) const {
   work.describing = true;
   bool stopped = false;
 
-  // A void iterator is the opcode at its node's start, followed by one jump data slot per callback
-  // section; the node's cmd_index is the last command of the last section. Skipping only that command
-  // used to run the iterator - and every effect in its callbacks.
+  // The iterator opcode precedes its embedded callback sections.
   const auto is_effect_iterator = [&](const size_t i, const block_description& bd) {
     return i == bd.cmd_start && bd.cmd_index > i && i + 1 < cmds.size() && find_basicf_by_fp(cmds[i + 1].fp) == basicf::jump &&
            cmds[i + 1].arg > int64_t(i + 1) && cmds[i + 1].arg <= int64_t(bd.cmd_index) + 1;
   };
 
-  // Effect-ness is a property of the producing node (a void function/iterator): only its result
-  // command is the effect to skip — argument pushes inside it must still be evaluated.
+  // Evaluate argument commands even for a node whose effect is skipped.
   const auto cmd_is_effect = [&](const size_t i) {
     const size_t n = i < cmd_node.size() ? cmd_node[i] : SIZE_MAX;
     if (n == SIZE_MAX || !block_descs[n].effect) return false;
@@ -174,8 +314,7 @@ void container::describe(context* ctx, const description_callback_t& fn) const {
     if (bd.cmd_index == i) return true;
     return is_effect_iterator(i, bd);
   };
-  // Where describe() continues after skipping effect command `i`: past the command, or for a void
-  // iterator past its whole callback range.
+  // Resume past the skipped command or the entire iterator body.
   const auto skip_effect = [&](const size_t i) -> size_t {
     const auto& bd = block_descs[cmd_node[i]];
     return is_effect_iterator(i, bd) ? bd.cmd_index + 1 : i + 1;
@@ -194,9 +333,7 @@ void container::describe(context* ctx, const description_callback_t& fn) const {
         std::invoke(cmd.fp, cmd.arg, &work, this);
         work.current_index += 1;
       } catch (const std::exception& e) {
-        // Stop at the first command that cannot run (an `execute`, or a real error). Carrying on
-        // without its result made every later command consume the wrong stack slots: invented
-        // values, and in unsafe mode reads below the stack.
+        // Further instructions would read a stack missing this command's result.
         ok = false;
         error = e.what();
         work = std::move(before);
@@ -339,8 +476,7 @@ void script_container::error_at(const context* ctx, const std::string_view& msg)
 }
 
 std::string_view container::get_command_name(const size_t index) const {
-  // Names are not stored per command: basic ops resolve from their function pointer, user functions
-  // and builtins (assert/trace/...) from their producing description node via cmd_node.
+  // Resolve basic handlers directly and named calls through their description node.
   if (index >= cmds.size()) return std::string_view();
   const basicf bf = find_basicf_by_fp(cmds[index].fp);
   if (bf != basicf::invalid) return to_string(bf);
@@ -352,8 +488,6 @@ std::string disassemble(const container& scr) {
   for (size_t i = 0; i < scr.cmds.size(); ++i) {
     const int64_t arg = scr.cmds[i].arg;
 
-    // Opcode identity is recovered from the function pointer (basic ops) or, for user functions,
-    // from the producing description node (via cmd_node) — never stored per command.
     const basicf op = find_basicf_by_fp(scr.cmds[i].fp);
     if (op == basicf::invalid) {
       if (const auto* conv = scr.find_conversion(scr.cmds[i].fp); conv != nullptr) {
@@ -423,10 +557,7 @@ container_view::container_view(const script_container* scr, const size_t start, 
 
 void container_view::process(context* ctx) const {
   current_script_guard guard(ctx, scr);
-  // `chance` mixes the context's state (the frame) with states fixed per script and occurrence, so a
-  // callback body run once per element rolled the same value for every element. Each callback call
-  // gets its own context state for its duration: still a function of the frame and of how far the run
-  // has got, so the same inputs in the same frame roll the same values.
+  // Derive a roll stream for this callback and restore the caller's state on exit.
   struct frame_state_guard {
     context* ctx;
     uint64_t state;

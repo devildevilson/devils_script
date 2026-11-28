@@ -1,10 +1,24 @@
 #include "devils_script/basic_functions.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 #include "devils_script/context.h"
 #include "devils_script/container.h"
 #include "devils_script/prng.h"
+#include "packet_math.h"
+
+// Runtime handlers for the VM's basic opcodes.
+//
+// Each handler receives the command immediate, a mutable context, and the owning script.
+// Stack indices stored in bytecode are relative to the current frame. Safe variants check
+// stack types, and typed argument and saved-slot reads also check the declaration recorded
+// by the compiler. Integer accumulation wraps and floating-point equality uses the DS epsilon.
+//
+// Effect commands receive their name as a stack value before invocation. List pipelines read
+// three immediate-data slots from the command stream, execute callbacks in their recorded
+// ranges, and then advance past those ranges. Scalar and packet chance handlers share the
+// same calculation from context seed, call site, script seed and stream.
 
 namespace devils_script {
 
@@ -22,11 +36,7 @@ void check_script_arg_type(const int64_t arg, const context* ctx, const script_c
   }
 }
 
-// Saved-value analogue of check_script_arg_type: validates the runtime type of saved slot `arg`
-// (within the current frame) against the type the parser recorded for it. Catches a saved slot read
-// before being written (e.g. a ctx_save inside an untaken branch) — its runtime type is empty and so
-// mismatches the declared one. Skips typeless slots (the same any_type slots the arg check skips, e.g.
-// an in/out ctx:save of a bare arg recorded as a 'view').
+// Reject reads of unwritten typed saved slots. Typeless slots skip the type check.
 void check_script_saved_type(const int64_t arg, const context* ctx, const script_container* scr) {
   if (scr == nullptr || arg < 0 || static_cast<size_t>(arg) >= scr->saved.size()) return;
 
@@ -471,12 +481,42 @@ int64_t pushcurrent(int64_t, context* ctx, const script_container*) {
   return 1;
 }
 
+script_float_t detail::chance_value(const uint64_t seed, const uint64_t site, const uint64_t script_seed, const uint64_t stream) noexcept {
+  return script_float_t(prng::prng_normalize(prng::mix_splitmix(seed, site, script_seed, stream)));
+}
+
 int64_t pushchance(int64_t arg, context* ctx, const script_container* scr) {
-  const auto state = std::bit_cast<uint64_t>(arg);
-  const auto val = prng::mix(ctx->prng_state, state, scr->prng_state);
-  const double norm = prng::prng_normalize(val);
-  ctx->stack.push(norm);
+  ctx->stack.push(detail::chance_value(ctx->prng_state, std::bit_cast<uint64_t>(arg), scr->prng_state, ctx->random_stream));
   return 1;
+}
+
+detail::packet_result detail::packet_chance(const script_container& script, const size_t pc,
+                                           const std::span<context* const> rows, const packet_mask& mask) {
+  const auto site = std::bit_cast<uint64_t>(script.cmds[pc].arg);
+  std::array<size_t, packet_width> lanes;
+  std::array<uint64_t, packet_width> seeds, streams;
+  std::array<script_float_t, packet_width> results;
+  size_t count = 0;
+  for (size_t lane = 0; lane < rows.size(); ++lane) {
+    if (!mask.test(lane)) continue;
+    lanes[count] = lane;
+    seeds[count] = rows[lane]->prng_state;
+    streams[count] = rows[lane]->random_stream;
+    ++count;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    results[i] = chance_value(seeds[i], site, script.prng_state, streams[i]);
+  }
+  for (size_t i = 0; i < count; ++i) {
+    auto* ctx = rows[lanes[i]];
+    try {
+      ctx->stack.push(results[i]);
+      ++ctx->current_index;
+    } catch (...) {
+      return {lanes[i], std::current_exception()};
+    }
+  }
+  return {};
 }
 
 int64_t pushargcontext(int64_t, context* ctx, const script_container* scr) {
@@ -552,8 +592,7 @@ void push_any_to_list(std::vector<stack_element>& list, const any_stack& val) {
 
 int64_t list_op_data(int64_t, context*, const script_container*) { return 0; }
 
-// Push the command name (packed string-pool ref in `arg`) onto the stack just before an effect call,
-// so the on_effect callback can read it as an ordinary stack value instead of a per-command side table.
+// Push the packed command name before the effect handler.
 int64_t push_command_name(int64_t arg, context* ctx, const script_container* scr) {
   const auto [pos, size] = unpackstrid(arg);
   ctx->stack.push(scr->get_string(pos, size));
@@ -561,9 +600,7 @@ int64_t push_command_name(int64_t arg, context* ctx, const script_container* scr
 }
 
 namespace detail {
-// Reads the command name pushed on the stack top ahead of an effect call and removes it, leaving the
-// function's arguments back on top. Called at the start of every on_effect branch so the name reaches
-// the callback as an ordinary stack value (no command_names side table).
+// Recover the name and leave the effect arguments on top.
 std::string_view take_command_name(context* ctx) {
   const auto name = ctx->stack.safe_get<std::string_view>(-1);
   ctx->stack.erase();
@@ -572,9 +609,7 @@ std::string_view take_command_name(context* ctx) {
 }
 
 int64_t list_pipeline(int64_t arg, context* ctx, const script_container* scr) {
-  // Metadata lives inline in the instruction stream, not a side table: the opcode arg packs
-  // (kind, list_index); the three following cmd slots carry, as immediates read here, the callback
-  // ranges, the resume point and the captured input element type. P is this opcode's own index.
+  // Three immediate slots after the opcode carry ranges, resume index, and element type.
   const size_t P = ctx->current_index;
   const auto [kind_raw, list_index_raw] = unpack2(arg);
   const auto kind = container::list_pipeline_kind(kind_raw);

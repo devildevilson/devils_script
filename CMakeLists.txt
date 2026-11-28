@@ -25,6 +25,10 @@ include(cmake/architecture.cmake)
 # layout of stack values and the meaning of the public accessors, so it propagates PUBLIC - a
 # consumer has to see the same setting the library was built with.
 option(DS_32BIT "Use 32-bit script numbers (int32_t / float)" OFF)
+set(DS_BATCH_SIZE "64" CACHE STRING "Maximum number of rows in an independent script batch")
+if (NOT DS_BATCH_SIZE MATCHES "^[1-9][0-9]*$")
+  message(FATAL_ERROR "DS_BATCH_SIZE must be a positive integer (got '${DS_BATCH_SIZE}')")
+endif()
 
 # MSVC runtime: default to the DLL runtime (replaces the hand-written /MD /MDd). Guarded so a
 # consumer embedding devils_script can pick the static runtime instead.
@@ -123,6 +127,7 @@ target_link_libraries(devils_script PUBLIC tavl)
 target_compile_features(devils_script PUBLIC cxx_std_20)
 target_compile_definitions(devils_script PUBLIC
   DEVILS_SCRIPT_32BIT=$<BOOL:${DS_32BIT}>
+  DEVILS_SCRIPT_BATCH_SIZE=${DS_BATCH_SIZE}
   DEVILS_SCRIPT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
   DEVILS_SCRIPT_VERSION_MINOR=${PROJECT_VERSION_MINOR}
   DEVILS_SCRIPT_VERSION_PATCH=${PROJECT_VERSION_PATCH}
@@ -193,7 +198,8 @@ if (DS_BUILD_TESTS)
     -DDS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
     -DTAVL_SOURCE_DIR=${tavl_SOURCE_DIR}
     -DREFLECT_SOURCE_DIR=${reflect_SOURCE_DIR}
-    -DTAVL_LIBRARY=$<TARGET_FILE:tavl>)
+    -DTAVL_LIBRARY=$<TARGET_FILE:tavl>
+    -DDS_BATCH_SIZE=${DS_BATCH_SIZE})
   add_test(NAME devils_script_bits32_build COMMAND ${CMAKE_COMMAND}
     --build ${CMAKE_CURRENT_BINARY_DIR}/bits32)
   add_test(NAME devils_script_bits32 COMMAND ${CMAKE_CURRENT_BINARY_DIR}/bits32/devils_script_bits32)

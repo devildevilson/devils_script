@@ -130,8 +130,7 @@ constexpr std::string_view inside2(const std::string_view& input, const std::str
 }
 
 constexpr bool is_whitespace(char c) {
-  // Include your whitespaces here. The example contains the characters
-  // documented by https://en.cppreference.com/w/cpp/string/wide/iswspace
+  // Whitespace code points per iswspace.
   constexpr char matches[] = { ' ', '\n', '\r', '\f', '\v', '\t' };
   return std::any_of(std::begin(matches), std::end(matches), [c](char c0) { return c == c0; });
 }

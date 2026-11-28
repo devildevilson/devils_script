@@ -92,11 +92,7 @@ public:
     rpn_conversion_ctx() = default;
     rpn_conversion_ctx(rpn_conversion_ctx&&) = default;
     rpn_conversion_ctx& operator=(rpn_conversion_ctx&&) = default;
-    // A copy is a fresh, empty scratch. parse_context is copied once per overload trial, and during
-    // the semantic pass this is only an append-only store for the tokens the trial splits off scope
-    // paths; command blocks keep pointing at the storage they were built over, so existing tokens stay
-    // readable through the original. Copying the whole script's tokens into every trial made overload
-    // resolution of long expressions roughly cubic.
+    // Overload trials start with empty scratch. Existing blocks still reference the original tokens.
     rpn_conversion_ctx(const rpn_conversion_ctx&) noexcept {}
     rpn_conversion_ctx& operator=(const rpn_conversion_ctx&) noexcept { output.clear(); token_storage.clear(); return *this; }
 
@@ -104,9 +100,7 @@ public:
     std::string_view token_text(const token_ref& token) const noexcept;
     token_ref store_token(std::string_view text, size_t line = 0, size_t column = 0);
 
-    // Path N: build the same rpn block stream as convert_block, but from a tavl AST (make_script_ast)
-    // instead of text. Reuses convert_scope for lvalue scope-path splitting; tavl already supplies math
-    // precedence so the shunting-yard (convert/convert_block) is bypassed. Returns the root row count.
+    // Normalize the AST into prefix blocks and return the root row count.
     size_t normalize(const std::vector<tavl::node>& tree, std::string_view src);
     size_t normalize_block(const tavl::node* block, std::string_view src);
     void normalize_row(const tavl::node* row, std::string_view src);
@@ -137,10 +131,7 @@ public:
     bool braced_args() const;
     bool empty() const;
 
-    // Forward range over the direct child blocks, auto-skipping `custom_description`
-    // entries. Replaces the hand-rolled `child = command_block(args, offset);
-    // offset += child.size(); if (child.name() == custom_description_constant) continue;`
-    // idiom that was repeated across the clause-folding functions.
+    // Iterate direct children, skipping custom descriptions.
     struct child_iterator {
       const command_block* parent;
       size_t offset;
@@ -173,23 +164,17 @@ public:
     size_t source_column;   // (used to stamp script_container::locs for error reporting)
     size_t unlimited_func_index;
     size_t list_index_upvalue;
-    // Lists whose pipeline callback is being compiled. The running pipeline holds a reference into
-    // such a list, so nothing inside the callback may change it.
+    // Protect live lists from mutation while compiling their callbacks.
     std::vector<size_t> iterated_lists;
     size_t prev_chaining;
     size_t description_placeholder_depth;
 
-    // Peak parse-time operand-stack depth reached so far (max of stack_types.size() plus, at each
-    // `execute` site, the sub-script's own peak stacked above the caller's frame). Reset per parse in
-    // init(); stored into container::max_stack at parse end. `max_child_saved` is the deepest
-    // max_saved among all executed sub-scripts; container::max_saved = saved.size() + max_child_saved.
+    // Track the operand peak and the deepest callee frames.
     size_t max_stack_depth;
     size_t max_child_saved;
     size_t max_child_lists;   // deepest max_lists among executed sub-scripts; see container::max_lists
     size_t max_child_args;    // deepest max_args among executed sub-scripts; see container::max_args
-    // Upper bounds enforced at parse end (default to the context's stack/local-vars sizes). A script
-    // whose computed max_stack/max_saved exceeds these is rejected so it can never overrun the runtime
-    // stacks. Set before parsing to carve scripts into nesting classes with smaller budgets.
+    // Limits used to reject scripts that would exceed context capacity.
     size_t max_stack_limit;
     size_t max_saved_limit;
     int64_t conversion_cost;
@@ -197,19 +182,13 @@ public:
     std::vector<std::string_view> function_names;
     std::vector<int64_t> scope_stack;
     std::vector<std::string_view> stack_types;
-    // Diagnostics are transactional just like the rest of parse_context: an overload candidate
-    // receives a copy, so warnings produced only by a rejected candidate disappear with that copy.
+    // Discard warnings from rejected overload candidates.
     std::vector<std::string> warnings;
 
-    // Command slots that carry immediate data instead of an instruction (iterator callback ranges,
-    // list_pipeline metadata). They are never executed, and the peephole must not read them as
-    // opcodes - an iterator range slot in particular holds a `jump` fp but is not a jump.
+    // Immediate data can resemble opcodes. Skip these slots during optimization.
     std::vector<size_t> data_slots;
 
-    // Every place where a compiled command index is stored inside a command argument. Recorded as
-    // codegen writes it, because some of these fields cannot be recovered afterwards: the nullable
-    // scope guard packs its target into half an argument behind a template fp that no opcode table
-    // knows, and list_pipeline stores its section bounds relative to its own command.
+    // Argument fields containing absolute or relative command indices to relocate.
     struct cmd_index_field {
       size_t cmd;             // command whose argument holds the index
       size_t base;            // index is stored relative to this command (SIZE_MAX = absolute)
@@ -218,11 +197,7 @@ public:
     };
     std::vector<cmd_index_field> cmd_index_fields;
 
-    // `context` pushes whose scope turned out to be dead: the block compiled to
-    // `context; <direct ctx read>; erase`, and the read takes the context from `context*` itself.
-    // The peephole drops the push and its unwind. `scope_slot` is the operand-stack slot the push
-    // occupied, so description nodes that named it as their scope can stop naming a slot that is no
-    // longer there. See system::optimize_commands.
+    // Removable context push/unwind pairs with their description scope slot.
     struct dead_context_push { size_t cmd; size_t unwind; int64_t scope_slot; };
     std::vector<dead_context_push> dead_context_pushes;
 
@@ -242,10 +217,7 @@ public:
     void init(const system& sys, container& c);
 
     uint64_t gen_value();           // advances this parse's PRNG (seeded from system at parse start)
-    // Seeds this parse's PRNG with the system's next script state and draws the script's own state
-    // from it. `chance` mixes that state, a per-occurrence state and the context's state: the first two
-    // are fixed per script, so they have to differ between scripts - seeded from the system seed
-    // alone, every script drew the same states and gave the same rolls.
+    // Derive the script seed and per-site PRNG state from the system sequence.
     void seed_script(const system& sys, container& c);
 
     bool is_func_subblock() const;
@@ -269,8 +241,7 @@ public:
     bool is_object() const;
 
     bool pop_while_ignore();
-    // Drops the ignore_value placeholders above `size`: what a value-less (effect) child reported.
-    // Anything at or below `size` belongs to an enclosing block and stays.
+    // Drop placeholders belonging to the child above size.
     void drop_ignore_above(const size_t size);
 
     template <typename T>
@@ -283,10 +254,7 @@ public:
 
   using parse_ctx = parse_context;
 
-  // Codegen sink: wraps (system, parse_ctx, container) and centralizes instruction emission +
-  // forward-jump backpatching, so function init-callbacks stop hand-rolling the
-  // `std::vector<size_t> jumps; ...; cmds[i].arg = cmds.size()` dance. Thin facade over
-  // push_basic_function (the insn table) — does not own stack_types yet (still in parse_ctx).
+  // Emit instructions and patch forward jumps against the current parse state.
   struct emitter {
     const system* sys;
     parse_ctx* ctx;
@@ -304,11 +272,7 @@ public:
     void mark(label& l, const size_t cmd_index) const; // record an already-emitted cmd as a jump-site
     void bind(label& l) const;                         // patch every recorded site to current cmds.size()
 
-    // Emit one guarded clause of a control-flow combinator. When `guarded`, a `condjump`
-    // on the boolean test the caller just emitted skips the body (to a fresh per-clause
-    // label) if it is false; then `emit_body()` runs; then an unconditional jump to the
-    // shared `end`; finally the skip label is bound past the body. Centralizes the
-    // condjump/jump/bind ordering shared by select and random.
+    // Skip a false guard, otherwise emit the body and jump to the shared end.
     template <typename Body>
     void guarded_clause(label& end, const bool guarded, Body&& emit_body) const {
       label skip = make_label();
@@ -336,9 +300,7 @@ public:
     ftype type;
     init_fn_t init;
     container::description_node_kind description_kind = container::description_node_kind::unknown;
-    // Set for everything registered by init_math()/init_basic_functions(). Constant folding only
-    // touches names whose every overload carries this flag, so a user registration under a
-    // built-in name (which may have a different result or effects) is never folded away.
+    // Folding requires every overload of the name to be built-in.
     bool builtin = false;
   };
 
@@ -367,9 +329,7 @@ public:
     ~nest_level_changer() noexcept;
   };
 
-  // Tracks the source position of the block currently being emitted so that emitted commands
-  // can be stamped into script_container::locs. Restores the previous position on scope exit,
-  // which leaves a parent block's position in effect again after its children are processed.
+  // Set the current source position and restore the parent position on exit.
   class source_position_changer {
   public:
     parse_ctx* ctx;
@@ -426,8 +386,7 @@ public:
   using argument_callback = std::function<void(parse_ctx*, container*, const size_t, const command_block&)>;
 
   using err_fn = std::function<void(const std::string &)>;
-  // Maps a script name to a pre-compiled, caller-owned sub-script for the `execute` builtin.
-  // The registry must outlive any container parsed against it. Returns nullptr when unknown.
+  // Resolve a caller-owned container that outlives its compiled callers. nullptr means unknown.
   using script_resolver_t = std::function<const script_container*(std::string_view)>;
   enum class safety { unsafe, safe };
   struct options { uint64_t seed; enum safety safety; bool optimize; err_fn error; err_fn warning; options() noexcept; };
@@ -444,43 +403,34 @@ public:
   void register_implicit_conversion(int32_t cost = 1);
 
   bool is_arithmetic_type(const std::string_view& type) const noexcept;
-  // True when `name` is registered and every one of its overloads came from init_math() /
-  // init_basic_functions(). Constant folding uses this as its permission check.
+  // Check whether all overloads of a registered name are built-in.
   bool is_builtin_function(const std::string_view& name) const;
   std::string_view arithmetic_block_for(const std::string_view& type) const noexcept;
   std::optional<int32_t> implicit_conversion_cost(const std::string_view& from, const std::string_view& to) const;
   bool can_convert_implicitly(const std::string_view& from, const std::string_view& to) const;
   void setup_type_conversion(parse_ctx* ctx, container* scr, const std::string_view& from, const std::string_view& to) const;
-  // An argument block's own `condition` has no meaning: nothing would evaluate it, so
-  // `max(1, { condition = false, 30 })` used to be 30. Only ADD/MUL terms and the bodies of
-  // select/sequence/switch/random take a condition, and they consume it themselves.
+  // Conditions belong to ADD/MUL terms and select/sequence/switch/random bodies.
   void reject_ignored_condition(const command_block& arg_block, const std::string_view& function) const;
-  // The type a named saved/argument slot keeps when `value_type` is stored into it. A slot has one
-  // type for the whole script: retyping it made every earlier read fail at run time. An untyped slot
-  // takes the value's type; a value on top of the stack may convert to the slot's type.
+  // A slot's first type is fixed. Later values must match or convert to it.
   std::string_view slot_value_type(parse_ctx* ctx, container* scr, const std::string_view& slot_type, const std::string_view& value_type,
                                    const bool value_on_top, const std::string_view& slot) const;
-  // Converts the value on top to `to` through the registered implicit conversions, or rejects it.
-  // `what` names the producer in the error. Does nothing when `to` accepts any type.
+  // Convert the stack top implicitly or reject it, naming the producer in the error.
   void convert_top_to(parse_ctx* ctx, container* scr, const std::string_view& to, const std::string_view& what) const;
 
   void toggle_safety();
   bool safety() const;
-  // Peephole optimization of the compiled command stream. On by default; turning it off compiles the
-  // literal lowering, which is what the optimizer is differentially tested against.
+  // Enabled by default. Disable for literal lowering.
   void toggle_optimizations();
   bool optimizations() const;
   [[noreturn]] void raise_error(const std::string &msg) const;
   void raise_warning(const std::string& msg) const;
   uint64_t get_seed() const;
   void reseed(const uint64_t val);   // also restarts the per-script sequence (see next_script_state)
-  // The next fixed random state for a script being parsed: the system's own sequence, so every script
-  // gets a distinct state whatever its name, reproducibly for the same seed and parse order.
+  // Draw a per-script state reproducible for the same seed and parse order.
   uint64_t next_script_state() const noexcept;
   std::string dump_registered_functions() const;
 
-  // Installs the resolver used by the `execute` builtin to look up sub-scripts by name during
-  // parsing. Set this once (before parsing) on the otherwise-const registry.
+  // Install the execute resolver before parsing.
   void set_script_resolver(script_resolver_t resolver);
   // Resolves a sub-script by name through the installed resolver (nullptr if none/unknown).
   const script_container* resolve_script(const std::string_view& name) const;
@@ -518,8 +468,7 @@ public:
   template <typename FROM, typename TO>
   void setup_type_conversion(parse_ctx* ctx, container* scr) const;
 
-  // Emits a safety-aware call instruction for a registered function/operator. The structural
-  // description node (with name/effect) is produced separately by setup_block_description.
+  // Emit the selected safe or unsafe handler. The block description is built separately.
   template <auto f, typename HT, is_valid_t<HT> vf>
     requires(valid_function_type<decltype(f)> && valid_stack_type_v<HT>)
   void emit_call_instruction(parse_ctx* ctx, container* scr, function_t safe, function_t unsafe, const int64_t scope_index) const;
@@ -528,13 +477,10 @@ public:
   template <typename RetT>
   void apply_call_stack_effect(parse_ctx* ctx, const size_t pops) const;
 
-  // Stores the parse-time peak stack / saved-frame usage onto the container and rejects a script that
-  // exceeds parse_context::max_stack_limit / max_saved_limit. Called once at the end of each parse.
+  // Record script resource peaks and reject any capacity overruns.
   void finalize_resource_usage(parse_ctx& ctx, container& c) const;
 
-  // Emits a push_command_name opcode (carrying `name` as a packed string-pool ref) and tracks the
-  // extra string_view on the parse stack. Used right before an effect call so its on_effect callback
-  // reads the name off the stack — replacing the per-command command_names side table.
+  // Push a pooled name before an effect call and account for it on the stack.
   void emit_command_name(parse_ctx* ctx, container* scr, const std::string_view& name) const;
 
   template <auto f>
@@ -599,11 +545,7 @@ public:
   template <typename RETURN_T, typename ROOT_T>
   std::tuple<tavl::event, tavl::error> parse(std::string_view name, tavl::parser& p, parse_context& ctx, container& c) const;
 
-  // Pre-reserves the container's growable storage from the normalized block stream (before
-  // codegen) to cut reallocations during compilation. Additive, so it also works correctly for
-  // streaming multi-batch parses. `block_count` is the number of rpn blocks, `token_bytes` the
-  // size of the token-text pool produced for this batch. Estimates are heuristic upper-ish
-  // bounds; shrink_to_fit trims any slack afterwards.
+  // Reserve additional container capacity from this batch of normalized blocks.
   void reserve_from_hint(container* scr, const size_t block_count, const size_t token_bytes) const;
 
   void setup_block_description(
@@ -621,19 +563,15 @@ public:
   script_container::string_ref store_string(container* scr, const std::string_view& str) const;
   void compact_source_storage(container* scr) const;
 
-  // Records that command `cmd` stores a compiled command index in its argument, so the peephole can
-  // relocate it. `base` is SIZE_MAX for an absolute index, or the command the index is relative to.
+  // Mark an index for relocation. SIZE_MAX base means an absolute index.
   void record_cmd_index(parse_ctx* ctx, const size_t cmd, const uint8_t half = 0,
                         const size_t base = SIZE_MAX, const bool zero_is_absent = false) const;
   // Marks `count` slots starting at `first` as immediate data rather than instructions.
   void record_data_slots(parse_ctx* ctx, const size_t first, const size_t count) const;
-  // Records a `context` push at `cmd`, unwound by the `erase` at `unwind` and occupying operand-stack
-  // slot `scope_slot`, whose scope turned out to be dead (see parse_context::dead_context_push).
+  // Record the dead context push, its unwind and the removed operand slot.
   void record_dead_context_push(parse_ctx* ctx, const size_t cmd, const size_t unwind, const int64_t scope_slot) const;
 
-  // Post-codegen peephole over the finished command stream. Fuses scope unwinds, drops dead context
-  // pushes and jumps that fall through, then relocates every stored command index and the
-  // description ranges. Runs before build_description_index(); a no-op when optimizations are off.
+  // Optimize and relocate commands before building the description index.
   void optimize_commands(parse_ctx& ctx, container& scr) const;
   std::string_view static_string_arg(const command_block& block, const std::string_view& name) const;
   size_t push_enum_literal(parse_ctx* ctx, container* scr, const std::string_view& enum_type, const std::string_view& value) const;
@@ -645,9 +583,7 @@ public:
   command_data::ftype get_token_type(const std::string_view& name) const;
   std::tuple<int32_t, int32_t, command_data::associativity, command_data::ftype> get_token_caps(const std::string_view& name) const;
 
-  // Register this system's operators into a tavl parser (name + precedence + fixity + assoc), so
-  // make_script_ast lexes/folds them correctly. Data-driven from mfuncs; `=`/`?=` (structural call
-  // operators, not in mfuncs) are added at the lowest precedence.
+  // Configure TAVL operators, including the lowest-precedence call operators.
   void configure_parser(tavl::parser& p) const;
   void scope_exit(parse_ctx* ctx, container* scr, const size_t count) const;
 private:
@@ -659,8 +595,7 @@ private:
   const command_data* resolve_function(parse_ctx* ctx, container* scr, const command_block& block, const std::string_view& name) const;
 
   uint64_t seed;
-  // Scripts parsed so far; atomic so a shared system can parse on several threads. Copying a system
-  // copies the count.
+  // Atomic parse count for per-script seeds on a shared system.
   struct script_counter {
     std::atomic<uint64_t> value{0};
     script_counter() noexcept = default;
@@ -678,8 +613,7 @@ private:
   std::unordered_map<std::string, std::vector<conversion_data>> implicit_conversions;
   std::unordered_map<std::string, std::function<std::optional<int64_t>(std::string_view)>> enums;
   script_resolver_t script_resolver;
-  // Raised only for the duration of init_math() / init_basic_functions(); stamped onto every
-  // command_data they register so folding can tell built-ins from user registrations.
+  // Tag registrations made by the built-in initialization routines.
   bool registering_builtins = false;
 };
 

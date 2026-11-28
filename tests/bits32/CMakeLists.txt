@@ -9,5 +9,6 @@ file(GLOB DS_SOURCES "${DS_SOURCE_DIR}/src/*.cpp")
 add_executable(devils_script_bits32 "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp" ${DS_SOURCES})
 target_include_directories(devils_script_bits32 PRIVATE
   "${DS_SOURCE_DIR}/include" "${TAVL_SOURCE_DIR}/include" "${REFLECT_SOURCE_DIR}")
-target_compile_definitions(devils_script_bits32 PRIVATE DEVILS_SCRIPT_32BIT=1)
+set(DS_BATCH_SIZE "64" CACHE STRING "Maximum number of rows in an independent script batch")
+target_compile_definitions(devils_script_bits32 PRIVATE DEVILS_SCRIPT_32BIT=1 DEVILS_SCRIPT_BATCH_SIZE=${DS_BATCH_SIZE})
 target_link_libraries(devils_script_bits32 PRIVATE "${TAVL_LIBRARY}")

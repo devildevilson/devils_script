@@ -18,18 +18,14 @@ namespace {
 
 using subtree = std::vector<tavl::node>;
 
-// How deep one row's expression may nest. tavl bounds bracket nesting, but not operator chains:
-// `- - - ... 1` recursed here, and `a + b + ...` is built in a loop yet yields a tree as deep as the
-// chain, which normalization and the semantic pass then walk recursively. Thousands of levels
-// overflowed the C++ stack; 256 also keeps such a row within a small thread stack.
+// Bound the recursion of Pratt parsing and later walks of long operator chains.
 constexpr size_t max_expression_depth = 256;
 
 std::string format_syntax_error(const tavl::source_span& span, std::string_view what) {
   return std::format("Syntax error @ {}:{}: {}", span.line, span.column, what);
 }
 
-// A malformed expression found by the Pratt pass. `err` is what the streaming API returns for the
-// row; what() is the full message.
+// A Pratt error carries both the streaming status and its diagnostic.
 class script_syntax_error final : public std::runtime_error {
 public:
   script_syntax_error(const tavl::error_type type, const tavl::source_span& span, std::string_view what) :
@@ -129,16 +125,14 @@ subtree parse_row(ev_cursor& c) {
   return row;
 }
 
-// The operand of `op` must start here. Without this check the operand was an empty-token leaf,
-// which a string context accepted as "".
+// Require an operand before parsing a prefix operator.
 void require_operand(const ev_cursor& c, const tavl::token& op) {
   if (!c.at_row_end()) return;
   throw script_syntax_error(tavl::error_type::err_missing_value, op.span,
                             std::format("missing operand after '{}'", c.p.content(op.span)));
 }
 
-// a bracket group: consume *_begin, each inner row -> a child expr, consume *_end.
-// `{}` ALWAYS becomes an object node (no single-child unwrap); `()`/`[]` likewise wrapped here.
+// Wrap all bracket groups, including single-child ones.
 subtree parse_bracket(ev_cursor& c) {
   const auto open = c.tok();
   const auto nt = block_node_type(c.type());
@@ -155,13 +149,11 @@ subtree parse_bracket(ev_cursor& c) {
 subtree parse_primary(ev_cursor& c) {
   if (is_begin_block(c.type())) return parse_bracket(c);
   const auto t = c.tok();                       // operand leaf (identifier / unrecognized path / number)
-  // An operator can be a leaf (a function named by a literal operator: `m = {...}`), but the call
-  // operators themselves cannot: `= x` has no function to call.
+  // Allow operator names as leaves except for call operators.
   if (c.is_op() && (c.content() == "=" || c.content() == "?="))
     throw script_syntax_error(tavl::error_type::err_expected_identifier, t.span,
                               std::format("expected a function name before '{}'", c.content()));
-  // A literal that is plainly an integer but does not fit is rejected here, where its position is
-  // known, rather than deep inside overload resolution.
+  // Reject out-of-range integers while the literal position is available.
   if (script_int_t value = 0; parse_integer_literal(c.content(), value) == integer_literal::out_of_range)
     throw script_syntax_error(tavl::error_type::err_number_out_of_range, t.span, integer_literal_out_of_range_message(c.content()));
   c.next();
@@ -213,9 +205,7 @@ bool is_script_event(tavl::event_type t) {
   return t != tavl::event_type::empty_row && t != tavl::event_type::got_comment;
 }
 
-// tavl's critical errors are lexical/structural (every block is data, see configure_parser), except
-// err_number_out_of_range: parse_primary reports that one against the real width of script_int_t
-// (32-bit builds too) and with a hint.
+// Let parse_primary report range errors against script_int_t.
 bool is_syntax_error(const tavl::error& err) {
   return err.is_critical() && err.type != tavl::error_type::err_number_out_of_range;
 }
@@ -272,8 +262,7 @@ std::tuple<tavl::event, tavl::error> make_script_ast(tavl::parser& p, script_ast
 
   for (;;) {
     auto [ev, err] = p.poll_event();
-    // Critical errors can arrive on any event, including the comments and empty rows skipped
-    // below; keep the first one and report it when the row ends, so the stream stays in sync.
+    // Record the first critical error even on skipped events. Report it at row end.
     if (is_syntax_error(err) && ctx.error.no_error()) ctx.error = err;
     if (ev.type == tavl::event_type::not_enought_data) return {ev, tavl::error{}};
 

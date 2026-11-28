@@ -4,6 +4,12 @@
 #include <iostream>
 #include <stdexcept>
 
+// Storage and reset operations for an execution context.
+//
+// Arguments and saved values use indexed slots. The operand stack has a separate live size and
+// keeps a type tag beside each value. Erasing a range moves the tags with the values. Resetting
+// a context discards the previous result and frame indices while retaining allocated storage.
+
 namespace devils_script {
 
 context::context(const size_t stack_capacity, const size_t saved_capacity)
@@ -24,8 +30,7 @@ std::string_view context::return_type() const { return _return_value.type(); }
 void context::clear() {
   current_script = nullptr;
   _return_value = any_stack{}; current_index = 0; frame_base = 0; arg_base = 0; saved_base = 0; list_base = 0; execute_depth = 0; callback_calls = 0; stack.resize(0);
-  // Untyped saved slots make a read before the write an error again. Without this a cleared context
-  // handed the previous run's saved value to the next one, even to a different script.
+  // Clear saved-slot type tags so reads before writes fail.
   std::fill(saved_stack._types.begin(), saved_stack._types.end(), std::string_view());
 }
 

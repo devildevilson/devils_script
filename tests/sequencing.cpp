@@ -1,7 +1,12 @@
 #include <doctest/doctest.h>
 #include "devils_script/system.h"
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <span>
 #include <vector>
 
 namespace ds = devils_script;
@@ -100,10 +105,319 @@ int64_t mark(int64_t value) {
   observed.results.push_back(value);
   return value;
 }
+int64_t id(scope s) { return s.id; }
+double fail(int64_t value) { throw std::runtime_error(std::to_string(value)); }
 bool mixed(int64_t first, std::string_view second, double third) {
   return first == 11 && second == "middle" && third == 3.25;
 }
+
+struct numeric_row {
+  double a, b;
+  int64_t i, j;
+};
+struct numeric_scope {
+  const numeric_row* row;
+  bool valid() const { return row != nullptr; }
+};
+double left(numeric_scope s) { return s.row->a; }
+double right(numeric_scope s) { return s.row->b; }
+int64_t left_int(numeric_scope s) { return s.row->i; }
+int64_t right_int(numeric_scope s) { return s.row->j; }
+double custom_add(double a, double b) noexcept { return a + b + 50.0; }
+double twice(double value) { return value * 2.0; }
+
+void register_numeric_scope(ds::system& sys) {
+  sys.register_function<&left>("a");
+  sys.register_function<&right>("b");
+  sys.register_function<&left_int>("i");
+  sys.register_function<&right_int>("j");
+}
+
+size_t packet_kernel_count(const ds::script_container& script) {
+  size_t count = 0;
+  for (size_t i = 0; i < script.cmds.size(); ++i) {
+    count += script.has_packet_kernel(i);
+  }
+  return count;
+}
+
+void process_independent_batches(const ds::script_container& script, const std::span<ds::context* const> rows) {
+  constexpr auto width = ds::script_container::max_independent_batch_size;
+  for (size_t start = 0; start < rows.size(); start += width) {
+    script.process_batch(rows.subspan(start, std::min(width, rows.size() - start)), ds::batch_order::independent);
+  }
+}
 } // namespace
+
+TEST_CASE("independent batch masks cover every configured lane") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  const auto script = sys.parse<double, void>("mask width", "value_or = { ctx:arg:take, ctx:arg:a * 2.0 + ctx:arg:b, 7.0 }");
+  constexpr auto width = ds::script_container::max_independent_batch_size;
+  std::vector<ds::context> contexts(width);
+  std::vector<ds::context*> rows;
+  rows.reserve(width + 1);
+  for (size_t i = 0; i < width; ++i) {
+    auto& ctx = contexts[i];
+    const bool take = i % 2 == 0;
+    ctx.set_arg(script.find_arg("take"), take);
+    if (take) {
+      ctx.set_arg(script.find_arg("a"), double(i));
+      ctx.set_arg(script.find_arg("b"), 0.5);
+    }
+    rows.push_back(&ctx);
+  }
+  script.process_batch(rows, ds::batch_order::independent);
+  for (size_t i = 0; i < width; ++i) {
+    CAPTURE(i);
+    CHECK(contexts[i].get_return<double>() == (i % 2 == 0 ? double(i) * 2.0 + 0.5 : 7.0));
+  }
+  rows.push_back(rows.front());
+  CHECK_THROWS_WITH(script.process_batch(rows, ds::batch_order::independent), doctest::Contains("limit is"));
+}
+
+TEST_CASE("packet blocks retain intermediate columns across bytecode instructions") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  sys.register_function<&twice>("host_twice");
+  auto script = sys.parse<double, void>("columns", "ctx:arg:a * 2.0 + ctx:arg:b").strip_description();
+  REQUIRE(script.has_packet_block(0));
+  const auto host = sys.parse<double, void>("host boundary", "host_twice(ctx:arg:a * 2.0 + ctx:arg:b)");
+  REQUIRE(host.has_packet_block(0));
+  ds::context a, b;
+  const std::array rows{&a, &b};
+  for (const auto* program : {static_cast<const ds::script_container*>(&script), static_cast<const ds::script_container*>(&host)}) {
+    a.set_arg(program->find_arg("a"), 3.0);
+    a.set_arg(program->find_arg("b"), 7.0);
+    b.set_arg(program->find_arg("a"), -4.0);
+    b.set_arg(program->find_arg("b"), 2.0);
+    process_independent_batches(*program, rows);
+    for (auto* row : rows) {
+      const auto actual = row->get_return<double>();
+      program->process(row);
+      CHECK(row->get_return<double>() == actual);
+      CHECK(row->stack.size() == 0);
+    }
+  }
+  for (auto& cmd : script.cmds) {
+    if (ds::find_basicf_by_fp(cmd.fp) == ds::basicf::pushvalue) cmd.arg = ds::pack_float(5.0);
+  }
+  CHECK_FALSE(script.has_packet_block(0));
+  process_independent_batches(script, rows);
+  CHECK(a.get_return<double>() == 22.0);
+  CHECK(b.get_return<double>() == -18.0);
+}
+
+TEST_CASE("packet blocks access only active rows and preserve scalar diagnostics") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  const auto script = sys.parse<double, void>("branches", R"ds(value_or = {
+    ctx:arg:gate > 0.0,
+    ctx:arg:a * 2.0 + ctx:arg:b,
+    chance + 10.0
+  })ds");
+  size_t blocks = 0;
+  for (size_t i = 0; i < script.cmds.size(); ++i) blocks += script.has_packet_block(i);
+  REQUIRE(blocks >= 3);
+  std::array<ds::context, 4> frames;
+  const std::array rows{&frames[0], &frames[1], &frames[2], &frames[3]};
+  for (size_t i = 0; i < rows.size(); ++i) {
+    rows[i]->random_stream = i;
+    const bool taken = i % 2 == 0;
+    rows[i]->set_arg(script.find_arg("gate"), taken ? 1.0 : -1.0);
+    if (taken) {
+      rows[i]->set_arg(script.find_arg("a"), double(i));
+      rows[i]->set_arg(script.find_arg("b"), 7.0);
+    }
+  }
+  process_independent_batches(script, rows);
+  for (auto* row : rows) {
+    const auto actual = row->get_return<double>();
+    script.process(row);
+    CHECK(row->get_return<double>() == actual);
+  }
+
+  rows[2]->set_arg(script.find_arg("b"), false);
+  auto scalar = *rows[2];
+  std::string message;
+  try {
+    script.process(&scalar);
+  } catch (const std::runtime_error& error) {
+    message = error.what();
+  }
+  REQUIRE_FALSE(message.empty());
+  CHECK_THROWS_WITH(process_independent_batches(script, rows), message.c_str());
+  CHECK(rows[0]->get_return<double>() == 7.0);
+  CHECK(rows[1]->get_return<double>() >= 10.0);
+  CHECK(rows[2]->current_index == scalar.current_index);
+  REQUIRE(rows[2]->stack.size() == scalar.stack.size());
+  CHECK(rows[2]->stack.safe_get<double>() == scalar.stack.safe_get<double>());
+}
+
+TEST_CASE("packet blocks read typed saved values after scalar writes") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  const auto script = sys.parse<double, void>("saved values", R"ds({
+    ctx_save = { count = ctx:arg:k + 1 }
+    (ctx:saved:count + 1) * 2.0 + ctx:arg:b
+  })ds");
+  size_t blocks = 0;
+  for (size_t i = 0; i < script.cmds.size(); ++i) blocks += script.has_packet_block(i);
+  REQUIRE(blocks == 2);
+  ds::context first, second;
+  const std::array rows{&first, &second};
+  first.set_arg(script.find_arg("k"), int64_t(3));
+  second.set_arg(script.find_arg("k"), int64_t(-5));
+  for (auto* ctx : rows) ctx->set_arg(script.find_arg("b"), 0.5);
+  process_independent_batches(script, rows);
+  CHECK(first.get_return<double>() == 10.5);
+  CHECK(second.get_return<double>() == -5.5);
+}
+
+TEST_CASE("typed packet kernels match resolved scalar arithmetic and comparison") {
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  const auto inf = std::numeric_limits<double>::infinity();
+  const numeric_row data[] = {
+    {1e16, 1.0, 9007199254740992, 9007199254740993}, {-7.0, 4.0, -7, 4},
+    {-0.0, 0.0, 1, 0}, {0.0, -0.0, 0, 1}, {nan, 1.0, 2, 1}, {1.0, nan, 1, 2},
+    {inf, inf, 1, 1}, {-inf, inf, INT64_MIN, -1}, {1.0, 1.0 + 5e-7, INT64_MAX, 1},
+  };
+  std::array<ds::context, std::size(data)> frames;
+  std::array<ds::context*, std::size(data)> rows;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    rows[i] = &frames[i];
+    rows[i]->set_arg(0, numeric_scope{&data[i]});
+  }
+  for (const bool safe : {false, true}) {
+    for (const bool optimize : {false, true}) {
+      CAPTURE(safe);
+      CAPTURE(optimize);
+      ds::system sys;
+      if (!safe) sys.toggle_safety();
+      if (!optimize) sys.toggle_optimizations();
+      sys.init_basic_functions();
+      sys.init_math();
+      register_numeric_scope(sys);
+      for (const auto formula : {"a * 2.0 + b / 3.0 % 5.0", "min(a, b)", "a * b", "value_or = { i < j, a * 2.0 + b, a - b }"}) {
+        CAPTURE(std::string_view(formula));
+        const auto script = sys.parse<double, numeric_scope>("arithmetic", formula).strip_description();
+        CHECK(packet_kernel_count(script) >= 1);
+        process_independent_batches(script, rows);
+        for (size_t i = 0; i < rows.size(); ++i) {
+          CAPTURE(i);
+          const double actual = rows[i]->get_return<double>();
+          script.process(rows[i]);
+          const double expected = rows[i]->get_return<double>();
+          if (std::isnan(expected)) {
+            CHECK(std::isnan(actual));
+          } else {
+            CHECK(std::bit_cast<uint64_t>(actual) == std::bit_cast<uint64_t>(expected));
+          }
+        }
+      }
+      for (const auto formula : {"i == j", "i != j", "a == b", "a != b", "i < j and a >= b", "i + j < i - j"}) {
+        CAPTURE(std::string_view(formula));
+        const auto script = sys.parse<bool, numeric_scope>("comparison", formula);
+        CHECK(packet_kernel_count(script) >= 1);
+        process_independent_batches(script, rows);
+        for (auto* row : rows) {
+          const bool actual = row->get_return<bool>();
+          script.process(row);
+          CHECK(actual == row->get_return<bool>());
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("packet arithmetic faults respect branch masks and input order") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  register_numeric_scope(sys);
+  const auto script = sys.parse<int64_t, numeric_scope>("remainder", "value_or = { i > 0, i % j, 42 }");
+  CHECK(packet_kernel_count(script) == 2);
+  const numeric_row data[] = {{0, 0, 7, 3}, {0, 0, 0, 0}, {0, 0, 7, 0}, {0, 0, 8, 3}};
+  std::array<ds::context, std::size(data)> frames;
+  std::array<ds::context*, std::size(data)> rows;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    rows[i] = &frames[i];
+    rows[i]->set_arg(0, numeric_scope{&data[i]});
+  }
+  CHECK_THROWS_WITH(process_independent_batches(script, rows), "Integer remainder by zero");
+  CHECK(rows[0]->get_return<int64_t>() == 1);
+  CHECK(rows[1]->get_return<int64_t>() == 42);
+  for (auto* row : rows) {
+    CHECK(row->current_script == nullptr);
+  }
+  const std::array prefix{rows[1], rows[0], rows[3]};
+  process_independent_batches(script, prefix);
+  CHECK(rows[3]->get_return<int64_t>() == 2);
+}
+
+TEST_CASE("packet planning respects operators registered by the caller") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.register_operator<&custom_add>("+", {11, ds::system::command_data::math_ftype::binary,
+                                                ds::system::command_data::associativity::left});
+  register_numeric_scope(sys);
+  const auto script = sys.parse<double, numeric_scope>("custom add", "a + b");
+  CHECK(packet_kernel_count(script) == 0);
+  const numeric_row data[] = {{2, 3, 0, 0}, {3, 4, 0, 0}};
+  ds::context first, second;
+  first.set_arg(0, numeric_scope{&data[0]});
+  second.set_arg(0, numeric_scope{&data[1]});
+  const std::array rows{&first, &second};
+  process_independent_batches(script, rows);
+  CHECK(first.get_return<double>() == 55.0);
+  CHECK(second.get_return<double>() == 57.0);
+}
+
+TEST_CASE("packet scheduling skips inactive commands and reports the first failing input") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  sys.register_function<&id>("id");
+  sys.register_function<&fail>("fail");
+  const auto script = sys.parse<double, scope>("packet errors", R"ds(select = {
+    { condition = id == 3, fail = 30 }
+    { condition = id == 2, fail = 20 }
+    { 1.0 }
+  })ds");
+  std::array<ds::context, 3> contexts;
+  const std::array rows{&contexts[0], &contexts[1], &contexts[2]};
+  for (size_t i = 0; i < rows.size(); ++i) {
+    rows[i]->set_arg(0, scope{int64_t(i + 1)});
+  }
+  CHECK_THROWS_WITH(process_independent_batches(script, rows), "20");
+  CHECK(contexts[0].get_return<double>() == 1.0);
+  for (auto* ctx : rows) {
+    CHECK(ctx->current_script == nullptr);
+  }
+  CHECK_THROWS_WITH(script.process_batch(rows), "20");
+  const std::array duplicate{rows[0], rows[0]};
+  CHECK_THROWS_AS(script.process_batch(duplicate, ds::batch_order::independent), std::invalid_argument);
+}
+
+TEST_CASE("ordered packets preserve observable native call order") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  sys.register_function<&id>("id");
+  sys.register_function<&mark>("mark");
+  const auto script = sys.parse<double, scope>("packet calls", "{ mark = id * 10, mark = id * 10 + 1 }");
+  ds::context first, second;
+  first.set_arg(0, scope{1});
+  second.set_arg(0, scope{2});
+  const std::array rows{&first, &second};
+  observed = {};
+  script.process_batch(rows);
+  CHECK(observed.results == std::vector<int64_t>{10, 11, 20, 21});
+}
 
 TEST_CASE("sequencing: runtime calls preserve argument positions and the outer stack") {
   SUBCASE("free value function") { check_user_calls<&ordered, void, &on_ordered>(true); }

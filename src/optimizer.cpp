@@ -54,8 +54,7 @@ void system::optimize_commands(parse_ctx& pctx, container& scr) const {
     if (slot < count) is_data[slot] = 1;
   }
 
-  // Reads the command index a recorded field currently holds, or nothing when the field says "no
-  // such section". Range bounds are exclusive, so `count` itself is a legal value.
+  // Exclusive range bounds may equal the command count.
   const auto read_field = [&](const parse_ctx::cmd_index_field& f) -> std::optional<size_t> {
     if (f.cmd >= count) return std::nullopt;
     const int64_t arg = scr.cmds[f.cmd].arg;
@@ -66,25 +65,19 @@ void system::optimize_commands(parse_ctx& pctx, container& scr) const {
     return size_t(absolute);
   };
 
-  // Commands something can enter at: a branch target, a callback-section bound, the script entry.
-  // A transform may drop one of those only if whatever pointed at it ends up in the same place.
+  // Preserve every entry point or relocate it to an equivalent command.
   std::vector<uint8_t> is_entry(count + 1, 0);
   is_entry[0] = 1;
   is_entry[count] = 1;
   for (const auto& field : pctx.cmd_index_fields) {
     if (const auto target = read_field(field)) is_entry[*target] = 1;
   }
-  // An iterator's first callback starts right after its block of range slots; every later section
-  // starts at the previous section's end, which the loop above already marked.
+  // The first callback starts after its metadata. Later starts equal previous ends.
   for (const size_t slot : pctx.data_slots) {
     if (slot + 1 <= count) is_entry[slot + 1] = 1;
   }
 
-  // describe() samples a node's value and scope right after the command `block_description::cmd_index`
-  // names, and starts matching a node at `cmd_start`. Those commands are observation points of a
-  // public API, not just instructions: a scope unwind's individual `erase`s are exactly where the
-  // enclosing nodes report their scope. Removing one moves the sample and changes what describe()
-  // reports, so an observed command stays put even when it would otherwise fuse away.
+  // Keep node starts and sample points so describe() sees the same stack state.
   std::vector<uint8_t> is_observed(count, 0);
   for (const auto& bd : scr.block_descs) {
     if (bd.cmd_start < count) is_observed[bd.cmd_start] = 1;
@@ -96,24 +89,15 @@ void system::optimize_commands(parse_ctx& pctx, container& scr) const {
     return is_data[i] ? basicf::invalid : find_basicf_by_fp(scr.cmds[i].fp);
   };
 
-  // --- a context push nothing reads -----------------------------------------
-  // `pushctxvalue`, `pushargvalue` and `pushlist` take the context out of `context*` itself, so a
-  // block that compiled to `context; <one of those>; erase` never uses the pushed object. Codegen
-  // recorded the shape when it produced one; all that is left is to check nothing branches inside.
-  //
-  // The description tree does observe these commands - the `ctx` node starts at the push and ends at
-  // the unwind - but relocation lands both ends on the surviving read, which reports the same value.
-  // What cannot survive is a node naming the pushed object as its *scope*: that slot is gone, and
-  // reading the slot number again would report whatever moved into it. Such a node loses its scope,
-  // which is what actually happened to it.
+  // Remove a dead context slot and clear description scopes that named it.
+  // Relocate the context node to the surviving read.
   for (const auto& push : pctx.dead_context_pushes) {
     const size_t cmd = push.cmd;
     const size_t unwind = push.unwind;
     if (unwind >= count || unwind <= cmd) continue;
     if (!keep[cmd] || !keep[unwind]) continue;
     if (opcode(unwind) != basicf::erase) continue;
-    // Anything that branches into the block would arrive with the push already skipped, so leave a
-    // block with a foreign entry point alone.
+    // Keep blocks with an entry inside the removed range.
     bool entered = false;
     for (size_t i = cmd + 1; i <= unwind && !entered; ++i) entered = is_entry[i];
     if (entered) continue;
@@ -127,13 +111,9 @@ void system::optimize_commands(parse_ctx& pctx, container& scr) const {
     }
   }
 
-  // --- fuse scope unwinds ---------------------------------------------------
-  // A run of single-slot `erase`s removes one stack slot per dispatch. When the slots it removes are
-  // contiguous - a repeated index, or the descending chain a scope-path exit emits - the whole run
-  // is one `erase_range`, which shifts the stack tail once instead of once per slot.
+  // Fuse contiguous single-slot erases into one erase_range.
   for (size_t i = 0; i < count;) {
-    // The first command of the run is observed too: it stays, but after fusing it performs the whole
-    // unwind, so whatever describe() would have sampled right after it changes as well.
+    // A sample at the first erase would see the fused unwind too early.
     if (!keep[i] || is_observed[i] || opcode(i) != basicf::erase) { ++i; continue; }
 
     size_t run_end = i + 1;
@@ -152,10 +132,7 @@ void system::optimize_commands(parse_ctx& pctx, container& scr) const {
     i += fused;
   }
 
-  // --- jumps that fall through ----------------------------------------------
-  // An unconditional jump onto the next surviving command. Dropping it is safe even when something
-  // branches to the jump itself, because the relocation below sends those references to the command
-  // the jump would have reached. Conditional jumps are left alone: they also consume a value.
+  // Remove unconditional jumps to the next surviving command.
   for (size_t i = 0; i < count; ++i) {
     if (!keep[i] || is_data[i] || is_observed[i] || opcode(i) != basicf::jump) continue;
     const int64_t target = scr.cmds[i].arg;
@@ -165,10 +142,7 @@ void system::optimize_commands(parse_ctx& pctx, container& scr) const {
     if (size_t(target) == next) keep[i] = 0;
   }
 
-  // --- jump threading -------------------------------------------------------
-  // A branch whose target is itself an unconditional jump can go straight to that jump's target.
-  // Nothing is removed, so this costs no relocation - but the skipped jump stops being executed, and
-  // describe() walks the stream by the same targets, so an observed jump is left in the chain.
+  // Thread through unobserved unconditional jumps.
   const auto is_branch = [&](const size_t i) {
     if (is_data[i]) return false;
     switch (find_basicf_by_fp(scr.cmds[i].fp)) {
@@ -204,9 +178,7 @@ void system::optimize_commands(parse_ctx& pctx, container& scr) const {
   if (survivors == count) return;
 
 
-  // `next_at` sends an index to the first surviving command at or after it, which is what a branch
-  // target or an exclusive range bound needs. `last_at` sends it to the last surviving command at or
-  // before it, for the inclusive end a description node stores.
+  // Round targets and exclusive bounds forward, inclusive description ends backward.
   std::vector<size_t> next_at(count + 1, 0);
   std::vector<size_t> last_at(count + 1, 0);
   {

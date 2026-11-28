@@ -2,6 +2,13 @@
 
 #include <charconv>
 
+// Shared literal parsing and low-level VM defaults.
+//
+// Integer literals use the configured script width and recognize decimal, hexadecimal, octal,
+// and binary forms. Parsing distinguishes an unrecognized token from an integer that exceeds
+// that width so the caller can report the error at the source position. Nullable calls use a
+// small mode value to choose the default representation for their expected result type.
+
 namespace devils_script {
 
 namespace {

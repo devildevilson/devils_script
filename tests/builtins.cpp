@@ -229,10 +229,15 @@ TEST_CASE("unsafe-mode execution") {
     sys.init_math();
     const auto cont = sys.parse<double, void>("script", "{ random = { { weight = 1, 3 }, { weight = 2, 6 }, { weight = 3, 9 } } }");
     ds::context ctx;
-    ctx.prng_state = 2;
-    cont.process(&ctx);
-    REQUIRE(ctx.is_return<double>());
-    CHECK(ctx.get_return<double>() == 6); // identical to the safe-mode "random" subcase
+    for (uint64_t stream = 0; stream < 32; ++stream) {
+      ctx.prng_state = 2;
+      ctx.random_stream = stream;
+      const auto pick = first_roll(cont, ctx) * 6.0;
+      const double expected = pick <= 1.0 ? 3.0 : pick <= 3.0 ? 6.0 : 9.0;
+      cont.process(&ctx);
+      REQUIRE(ctx.is_return<double>());
+      CHECK(ctx.get_return<double>() == expected);
+    }
   }
 
   SUBCASE("equality (cmpeq2_unsafe via ==)") {

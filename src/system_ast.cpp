@@ -6,13 +6,21 @@
 #include "devils_script/string-utils.hpp"
 #include "tavl/detail.h"
 
+// Normalize the TAVL expression tree into the prefix blocks consumed by system.cpp.
+// Block footprints give the direct argument counts. Tokens retain their source positions.
+// A single outer braced block exposes root rows. Within a row, braced calls lower like
+// assignment calls. Parenthesized calls supply positional arguments.
+//
+// Dotted and qualified callees are split into nested scope blocks. A path with no
+// function wraps the value directly. Guarded calls mark every scope that can fail.
+// Normalization preserves the parser's precedence and source positions for codegen.
+
 namespace devils_script {
 
 std::tuple<system::rpn_conversion_ctx::token_ref, size_t> system::rpn_conversion_ctx::convert_scope(const std::string_view& expr, block* arr, const size_t max_size, const size_t line, const size_t column) {
   using kind = block_kind;
 
-  // Every piece of a path names something: `a.`, `a..b`, `a:` and `:b` are malformed. split() drops
-  // an empty trailing piece, so `liege:child_id:` used to be accepted as `liege:child_id`.
+  // Reject empty path components, including trailing ones dropped by split().
   if (expr.find_first_of(".:") != std::string_view::npos) {
     size_t piece_start = 0;
     for (size_t i = 0; i <= expr.size(); ++i) {
@@ -126,8 +134,7 @@ size_t direct_child_count(std::span<system::rpn_conversion_ctx::block> data) {
 size_t system::rpn_conversion_ctx::normalize(const std::vector<tavl::node>& tree, std::string_view src) {
   if (tree.empty()) return 0;
   const tavl::node* root = tree.data();
-  // mirror convert_block's remove_brackets: if the whole input was a single braced block, descend
-  // one level so its elements become the root rows (else we'd get an extra wrapping block).
+  // Unwrap a single outer braced block to expose its rows.
   const auto rk = node_children(root);
   if (rk.size() == 1 && rk[0]->type == tavl::node_type::object) root = rk[0];
   return normalize_block(root, src);
@@ -158,8 +165,7 @@ auto system::rpn_conversion_ctx::normalize_token(const tavl::node* n, std::strin
   return store_token(out, sp.line, sp.column);
 }
 
-// Port of convert_block's per-token body, sourcing (lvalue, rhs) from a tavl row node.
-// Same size/args bookkeeping; reuses convert_scope.
+// Lower one row from its lvalue and rhs.
 void system::rpn_conversion_ctx::normalize_row(const tavl::node* row, std::string_view src) {
   std::string_view lvalue;
   size_t lvalue_line = 0, lvalue_column = 0;
@@ -181,9 +187,7 @@ void system::rpn_conversion_ctx::normalize_row(const tavl::node* row, std::strin
   normalize_call(lvalue, lvalue_line, lvalue_column, rhs, nullptr, nullable_call, src);
 }
 
-// `lvalue = rhs`, or `lvalue(call_args...)` when call_args is given: the callee may be a scope path
-// (`a.b:f`), split by convert_scope. Shared by rows and by calls written inside expressions, so the
-// two spellings compile alike.
+// Share lowering between assignment rows and expression calls.
 size_t system::rpn_conversion_ctx::normalize_call(std::string_view lvalue, const size_t lvalue_line, const size_t lvalue_column, const tavl::node* rhs,
                                                   const std::vector<const tavl::node*>* call_args, const bool nullable_call, std::string_view src) {
   const size_t cur_size = output.size();
@@ -216,14 +220,11 @@ size_t system::rpn_conversion_ctx::normalize_call(std::string_view lvalue, const
   else normalize_expr(rhs, src);
 
   const size_t size = output.size() - block_size;
-  // Each path element wraps the function block (when there is one) and the right-hand side. A pure
-  // scope path with a plain expression (`a.b = x`) has no function block; counting one anyway made the
-  // path swallow the next row, or read past the output when it was the last row.
+  // Count the function block only when the path names a function.
   const size_t lfn_size = lfn_index != SIZE_MAX ? 1 : 0;
   for (size_t i = cur_size; i < cur_size + lvalue_tokens_count; i += direct_child_count(output.data() + i, output.size() - i) + 1)
     output[i].size += size + lfn_size;
-  // `a.b ?= {...}` guards the path itself: every scope it walks may be invalid. Marking only the
-  // synthetic block under it guarded nothing, and an invalid `b` reached the block as its scope.
+  // Mark each traversed scope for a guarded call.
   const bool nullable_path = nullable_call && lvalue_is_empty;
   if (nullable_path) {
     for (size_t i = cur_size; i < cur_size + lvalue_tokens_count; ++i)
@@ -236,8 +237,7 @@ size_t system::rpn_conversion_ctx::normalize_call(std::string_view lvalue, const
   return output.size() - cur_size;
 }
 
-// Expression (rvalue) -> prefix blocks, mirroring convert()'s output but reading tavl's already
-// precedence-correct tree. Returns the footprint (1 + descendants).
+// Append a prefix subtree and return its footprint.
 size_t system::rpn_conversion_ctx::normalize_expr(const tavl::node* n, std::string_view src) {
   if (n->type == tavl::node_type::token) {
     const auto kind = is_string_literal(n) ? block_kind::string_literal : block_kind::node;
@@ -256,8 +256,7 @@ size_t system::rpn_conversion_ctx::normalize_expr(const tavl::node* n, std::stri
         throw std::runtime_error("A call needs a function name before its arguments, not an expression");
       const auto callee = node_text(ch[0], src);
       const auto& sp = ch[0]->token.span;
-      // f{...} is f = {...}; f(a, b) passes each argument. Both go through the same path as a row,
-      // so a scope path callee (`a:f(1)`) is split, and `=` rows are allowed inside the braces.
+      // Lower braced calls like assignment rows and positional calls by argument.
       if (ch[1]->type == tavl::node_type::object) return normalize_call(callee, sp.line, sp.column, ch[1], nullptr, false, src);
       const auto args = node_children(ch[1]);
       return normalize_call(callee, sp.line, sp.column, ch[1], &args, false, src);
@@ -290,9 +289,7 @@ size_t system::rpn_conversion_ctx::normalize_expr(const tavl::node* n, std::stri
     return output.size() - idx;
   }
 
-  // A parenthesized group in an expression is one value: `(a + b) * c`. Several elements, or none,
-  // used to be spliced into the parent's operands - `(1, 2) * 3` became `1 * 2`... and dropped the 3.
-  // Call arguments `f(1, 2)` are handled with the call above.
+  // Require one value per expression group. Calls handle argument lists separately.
   const auto elements = node_children(n);
   if (elements.size() != 1)
     throw std::runtime_error(std::format("A '{}' group in an expression must hold exactly one value, found {}",

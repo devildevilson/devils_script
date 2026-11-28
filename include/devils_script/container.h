@@ -2,14 +2,20 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <bitset>
 #include <string_view>
 #include <string>
 #include <vector>
 #include <array>
 #include <functional>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include "devils_script/common.h"
+
+#ifndef DEVILS_SCRIPT_BATCH_SIZE
+#define DEVILS_SCRIPT_BATCH_SIZE 64
+#endif
 
 // Compiled script representation and inspection helpers.
 //
@@ -25,7 +31,21 @@
 
 namespace devils_script {
 
+enum class batch_order {
+  ordered,     // Complete each context in input order, including any effects on shared data.
+  independent, // Group contexts by their next instruction. Their observable state must be independent.
+};
+
 struct container;
+
+namespace detail {
+static_assert(DEVILS_SCRIPT_BATCH_SIZE > 0);
+inline constexpr size_t packet_width = DEVILS_SCRIPT_BATCH_SIZE;
+using packet_mask = std::bitset<packet_width>;
+struct packet_result;
+struct packet_block_plan;
+using packet_kernel = packet_result (*)(const script_container&, size_t, std::span<context* const>, const packet_mask&);
+}
 
 // Legacy tree view used by older description callers. Prefer `container::describe`.
 struct node_view {
@@ -41,8 +61,7 @@ struct node_view {
 struct script_container {
   struct string_ref { size_t start, count; };
 
-  // Source position of the construct that emitted a command, kept 1:1 with `cmds`.
-  // Survives strip_description so runtime error messages can report `script '<name>' @ L:C`.
+  // Source location per command, retained by strip_description for runtime errors.
   struct src_loc { uint32_t line, column; };
 
   struct command {
@@ -86,50 +105,43 @@ struct script_container {
   std::vector<argument_data> args;
   std::vector<argument_data> saved;
   std::vector<argument_data> lists;
-  // Type names a command argument refers to by index (a list op's element type). Like the `type`
-  // fields above they view compile-time type names, never `string_pool`: the runtime copies them
-  // into stack and saved-slot type tags, which outlive the container.
+  // Indexed type names have static storage because runtime tags can outlive the container.
   std::vector<std::string_view> types;
-  // The type conversions `cmds` uses, by function pointer. They are template instances no opcode table
-  // knows, so this is where the disassembler finds their names. `from`/`to` view static type names.
+  // Conversion names keyed by handler for disassembly. Type names have static storage.
   struct conversion_info { function_t fp; std::string_view from, to; };
   std::vector<conversion_info> conversions;
   void note_conversion(const function_t fp, const std::string_view from, const std::string_view to);
   const conversion_info* find_conversion(const function_t fp) const noexcept;
   std::string string_pool;
   string_ref name{};
-  // Static return type of this script (the parse-time RETURN_T), as a stable type-name view.
-  // Used by `execute` to type-check a sub-script's return against the caller's expected type.
+  // Declared result type used to check `execute` calls.
   std::string_view return_type;
 
-  // Peak resource usage computed at parse time, accounting for `execute` nesting (the VM stack and
-  // the saved-value/list bases are reused across nested calls, so a sub-script's frame stacks on top
-  // of the caller's). `max_stack` is the deepest operand-stack depth any execution path through this
-  // script (and everything it executes) can reach; `max_saved` likewise for the saved-value frame.
-  // Both are conservative upper bounds (parse-time `ignore` placeholders may inflate `max_stack` by a
-  // small constant). Enable per-script stack sizing / nesting-class bucketing; checked at parse end
-  // against parse_context::max_stack_limit / max_saved_limit.
+  // Parse-time upper bounds for operand and saved stacks, including nested `execute` frames.
   size_t max_stack = 0;
   size_t max_saved = 0;
-  // Peak `context::lists` size this script (and everything it executes) reaches: this script's own
-  // lists plus the deepest nested `execute` list-frame chain. `create_lists` reserves exactly this so
-  // `list_frame_enter` never reallocates ctx->lists — otherwise a list-pipeline callback that runs a
-  // list-using sub-script would invalidate the `list&` reference the pipeline holds across the call.
+  // `create_lists` reserves this bound to keep list references stable during nested `execute`.
   size_t max_lists = 0;
-  // Peak argument-frame usage: this script's arguments plus the deepest nested `execute` chain of
-  // argument frames, which stack above each other in the fixed-size argument stack.
+  // Upper bound for argument slots, including nested `execute` frames.
   size_t max_args = 0;
 
   script_container() noexcept;
   void process(context* ctx) const;
+  static constexpr size_t max_independent_batch_size = detail::packet_width;
+  // Independent batches require distinct root contexts and are bounded by max_independent_batch_size.
+  // On error, earlier rows complete. Discard the failed row and later rows in independent mode.
+  void process_batch(std::span<context* const> contexts, batch_order order = batch_order::ordered) const;
+  // Reports whether this instruction has a prepared column handler for a multi-lane group.
+  bool has_packet_kernel(size_t index) const noexcept;
+  // Reports whether a straight-line column region can start at this instruction.
+  bool has_packet_block(size_t index) const noexcept;
   void shrink_to_fit();
   std::string_view get_string(const size_t start, const size_t count) const;
   std::string_view get_string(const string_ref& str) const;
   std::string_view get_name() const;
-  // Source position of the command at ctx->current_index ({0,0} if out of range).
+  // Current command location, or {0,0} if out of range.
   src_loc loc_at(const context* ctx) const;
-  // Throws std::runtime_error prefixed with `script '<name>' @ <line>:<column>: ` using the
-  // source position of the command at ctx->current_index. Used by runtime command handlers.
+  // Throws std::runtime_error with the script name and current source location.
   [[noreturn]] void error_at(const context* ctx, const std::string_view& msg) const;
   size_t find_arg(const std::string_view &name) const;
   std::string_view get_arg_name(const size_t index) const;
@@ -137,6 +149,14 @@ struct script_container {
   std::string_view get_saved_name(const size_t index) const;
   size_t find_list(const std::string_view &name) const;
   std::string_view get_list_name(const size_t index) const;
+
+private:
+  friend class system;
+  struct packet_instruction { size_t index; function_t scalar; detail::packet_kernel kernel; };
+  std::vector<packet_instruction> packet_instructions;
+  std::shared_ptr<const detail::packet_block_plan> packet_blocks;
+  void prepare_packet_kernels();
+  detail::packet_kernel packet_kernel_at(size_t index) const noexcept;
 };
 
 struct container : public script_container {
@@ -161,8 +181,7 @@ struct container : public script_container {
     instruction
   };
 
-  // Structural description node. The tree is stored in prefix order like command_block,
-  // but each node references the command range that evaluates it.
+  // Prefix-order node referencing its bytecode range.
   struct block_description {
     script_container::string_ref name;
     script_container::string_ref custom_description;
@@ -197,9 +216,7 @@ struct container : public script_container {
 
   using description_callback_t = std::function<void(const description_entry&)>;
 
-  // Per-command link to the block_description node that produced it (or SIZE_MAX for commands
-  // with no described node, e.g. internal control-flow jumps). Built by build_description_index.
-  // The command's opcode name and effect-ness are derived from this node, never stored per command.
+  // Producing description node per command, or SIZE_MAX if it has none.
   std::vector<size_t> cmd_node;
   std::vector<block_description> block_descs;
   std::vector<size_t> description_cmd_index_offsets;
@@ -213,9 +230,7 @@ struct container : public script_container {
   void make_table(context* ctx, node_view& viewer) const;
   void build_description_index();
   void describe(context* ctx, const description_callback_t& fn) const;
-  // Opcode name for command `index`: basic ops resolve from the function pointer, user functions from
-  // the producing description node (cmd_node). Introspection-only — needs the description data that a
-  // stripped script_container does not retain.
+  // Names a basic handler or uses its producing node for a user function.
   std::string_view get_command_name(const size_t index) const;
 };
 
@@ -262,9 +277,7 @@ struct script_function<R(Arg)> {
   R operator()(Arg in) const;
 };
 
-// Human-readable disassembly of the compiled command array — one line per instruction:
-// `idx: opcode <arg>`, with branch targets rendered as `-> N`. For debugging and for
-// golden tests that pin the output of the compilation step (see tests/disasm.cpp).
+// Formats one instruction per line with symbolic names and branch targets.
 std::string disassemble(const container& scr);
 
 }

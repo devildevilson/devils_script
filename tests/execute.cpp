@@ -1,6 +1,9 @@
 #include <doctest/doctest.h>
+#include <algorithm>
+#include <span>
 #include <unordered_map>
 #include <string>
+#include <vector>
 #include "devils_script/system.h"
 
 namespace ds = devils_script;
@@ -42,6 +45,76 @@ struct registry {
   }
 };
 
+}
+
+TEST_CASE("packet execution preserves rolls, branches, list callbacks and nested scripts") {
+  for (const bool optimized : {false, true}) {
+    CAPTURE(optimized);
+    ds::system sys;
+    sys.init_basic_functions();
+    sys.init_math();
+    if (!optimized) sys.toggle_optimizations();
+    const auto sub = sys.parse<double, void>("roll_list", R"ds({
+      ctx_save = { first = chance }
+      ctx:list:rolls = { add_to = ctx:saved:first, add_to = chance }
+      ctx:list:rolls = { sum = { this + chance } }
+    })ds");
+    registry scripts;
+    scripts.add("roll_list", sub);
+    scripts.install(sys);
+    const auto script = sys.parse<double, void>("choose", R"ds(random = {
+      { weight = 1.0, execute = { roll_list } }
+      { weight = 2.0, { 10.0, execute = { roll_list } } }
+    })ds");
+    size_t chance_kernels = 0;
+    size_t weight_kernels = 0;
+    for (size_t i = 0; i < script.cmds.size(); ++i) {
+      switch (ds::find_basicf_by_fp(script.cmds[i].fp)) {
+        case ds::basicf::chance: chance_kernels += script.has_packet_kernel(i); break;
+        case ds::basicf::sumsetstack:
+        case ds::basicf::mulsetstack:
+        case ds::basicf::cmplesseqd2: weight_kernels += script.has_packet_kernel(i); break;
+        default: break;
+      }
+    }
+    CHECK(chance_kernels == 1);
+    CHECK(weight_kernels == 4);
+    constexpr auto count = ds::script_container::max_independent_batch_size;
+    std::vector<ds::context> contexts(count);
+    std::vector<ds::context*> rows(count);
+    std::vector<double> expected(count);
+    const auto prepare = [&](ds::context& ctx, const size_t i) {
+      ctx.clear();
+      ctx.create_lists(&script);
+      ctx.prng_state = 17;
+      ctx.random_stream = i;
+    };
+    for (size_t i = 0; i < count; ++i) {
+      rows[i] = &contexts[i];
+      prepare(contexts[i], i);
+      script.process(rows[i]);
+      expected[i] = contexts[i].get_return<double>();
+      prepare(contexts[i], i);
+    }
+    if (count >= 64) {
+      CHECK(std::any_of(expected.begin(), expected.end(), [](double v) { return v < 4.0; }));
+      CHECK(std::any_of(expected.begin(), expected.end(), [](double v) { return v >= 10.0; }));
+    }
+    if (count >= 2) CHECK(expected[0] != expected[1]);
+    script.process_batch(rows, ds::batch_order::independent);
+    for (size_t i = 0; i < count; ++i) {
+      CHECK(contexts[i].get_return<double>() == expected[i]);
+      CHECK(contexts[i].current_script == nullptr);
+      prepare(contexts[i], i);
+    }
+    std::reverse(rows.begin(), rows.end());
+    const std::span reversed(rows);
+    script.process_batch(reversed.first(count / 2), ds::batch_order::independent);
+    script.process_batch(reversed.subspan(count / 2), ds::batch_order::independent);
+    for (size_t i = 0; i < count; ++i) {
+      CHECK(contexts[i].get_return<double>() == expected[i]);
+    }
+  }
 }
 
 TEST_CASE("execute: script-in-script calls") {

@@ -42,9 +42,7 @@ void system::register_implicit_conversion(const int32_t cost) {
 }
 
 namespace detail {
-// `first_argument_index` is the registration's own: whether the first parameter is the scope depends
-// on the HT it was registered with, not on what scope_t<F> would infer. Inferring it here listed an
-// HT=void function's first parameter as its scope and dropped it from the signature.
+// Use the registered scope type when displaying the signature.
 template <typename F, size_t first_argument_index>
 std::vector<std::string_view> make_argument_type_list() {
   std::vector<std::string_view> out;
@@ -213,8 +211,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
   using cur_arg_type = final_stack_el_t<Arg>;
   constexpr auto cur_arg_type_name = utils::type_name<cur_arg_type>();
   constexpr bool is_optional = utils::is_optional_v<cur_arg_type>;
-  // An optional argument is passed as its value (or as an invalid element when absent), so the
-  // conversions and the type check below work on the value type.
+  // Check optional arguments by value type. Absence uses an invalid element.
   using value_arg_type = std::conditional_t<is_optional, final_stack_el_t<utils::optional_value_t<cur_arg_type>>, cur_arg_type>;
   constexpr auto value_arg_type_name = utils::type_name<value_arg_type>();
 
@@ -291,10 +288,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
     if (!ctx->is_ignore()) {
       if (ctx->is_bool()) setup_type_conversion<bool, value_arg_type>(ctx, scr);
       if (ctx->is_integral()) setup_type_conversion<int64_t, value_arg_type>(ctx, scr);
-      // Widening conversions are emitted here directly, without consulting the registry. Narrowing a
-      // floating-point value to an integer is not one of them: it drops the fraction, so it has to be
-      // written out (`to_int`). Leaving it in meant an overload taking int64 could swallow `1.5` as
-      // `1`, and `1.5 > 1` compiled into `1 > 1`.
+      // Emit widening directly. Narrowing requires to_int.
       if constexpr (!std::is_integral_v<value_arg_type> || std::is_same_v<bool, value_arg_type>) {
         if (ctx->is_number()) setup_type_conversion<double, value_arg_type>(ctx, scr);
       }
@@ -312,8 +306,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
     raise_error(std::format("Could not parse argument {} for function '{}': function expects '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
   }
 
-  // A child that reported no value (an effect) is not an operand: parse_args drops its placeholder
-  // and moves on. Folding it would combine a value that is not on the stack.
+  // Skip effects that leave no operand.
   if (fn && !ctx->is_ignore()) std::invoke(fn, ctx, scr, index, block);
 
   return block.size();
@@ -330,8 +323,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
   using cur_arg_type = final_stack_el_t<Arg>;
   constexpr auto cur_arg_type_name = utils::type_name<cur_arg_type>();
   constexpr bool is_optional = utils::is_optional_v<cur_arg_type>;
-  // An optional argument is passed as its value (or as an invalid element when absent), so the
-  // conversions and the type check below work on the value type.
+  // Check optional arguments by value type. Absence uses an invalid element.
   using value_arg_type = std::conditional_t<is_optional, final_stack_el_t<utils::optional_value_t<cur_arg_type>>, cur_arg_type>;
   constexpr auto value_arg_type_name = utils::type_name<value_arg_type>();
 
@@ -411,10 +403,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
     if (!ctx->is_ignore()) {
       if (ctx->is_bool()) setup_type_conversion<bool, value_arg_type>(ctx, scr);
       if (ctx->is_integral()) setup_type_conversion<int64_t, value_arg_type>(ctx, scr);
-      // Widening conversions are emitted here directly, without consulting the registry. Narrowing a
-      // floating-point value to an integer is not one of them: it drops the fraction, so it has to be
-      // written out (`to_int`). Leaving it in meant an overload taking int64 could swallow `1.5` as
-      // `1`, and `1.5 > 1` compiled into `1 > 1`.
+      // Emit widening directly. Narrowing requires to_int.
       if constexpr (!std::is_integral_v<value_arg_type> || std::is_same_v<bool, value_arg_type>) {
         if (ctx->is_number()) setup_type_conversion<double, value_arg_type>(ctx, scr);
       }
@@ -432,8 +421,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
     raise_error(std::format("Could not parse argument {} for function '{}': function expects '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
   }
 
-  // A child that reported no value (an effect) is not an operand: parse_args drops its placeholder
-  // and moves on. Folding it would combine a value that is not on the stack.
+  // Skip effects that leave no operand.
   if (fn && !ctx->is_ignore()) std::invoke(fn, ctx, scr, index, block);
 
   return block.size();
@@ -451,8 +439,7 @@ void system::setup_type_conversion(parse_ctx* ctx, container* scr) const {
   if (!std::is_fundamental_v<FROM> && !std::is_same_v<final_stack_el_t<FROM>, bool>) raise_error(std::format("Could not convert from '{}' to '{}'", from_name, to_name));
   if (!std::is_fundamental_v<TO> && !std::is_same_v<final_stack_el_t<TO>, bool>) raise_error(std::format("Could not convert from '{}' to '{}'", from_name, to_name));
 
-  // Instantiate on the stack representations, so this emits the same function pointer that
-  // register_implicit_conversion would have stored for the same pair.
+  // Use the same conversion thunk as registry-based widening.
   const function_t fs[] = { &convert_unsafe<final_stack_el_t<FROM>, final_stack_el_t<TO>>, &convert<final_stack_el_t<FROM>, final_stack_el_t<TO>> };
   scr->cmds.push_back(container::command(fs[size_t(safety())], INT64_C(0)));
   scr->note_conversion(fs[size_t(safety())], from_name, to_name);
@@ -525,9 +512,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
     if (!init_f) {
       if constexpr (!unlimited_args) {
         if (args_count != 0 && args.args_count() > args_count) sys->raise_error(std::format("Too many arguments for function '{}'", args.name()));
-        // A function without parameters takes no arguments either; only one returning an object may
-        // be followed by a block, which runs in the returned scope. `age = 5` used to drop the 5, and
-        // `age = { bump = 1 }` the effect.
+        // A parameterless call only accepts a body if it returns a scope.
         if constexpr (args_count == 0 && uftype != user_function_type::object) {
           for (const auto& child : args.children()) {
             const auto n = child.name();
@@ -635,10 +620,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
             sys->apply_call_stack_effect<ret_type>(ctx, eff != nullptr ? 3 : 2);
           });
 
-          // `T f(T, T)` folds any number of arguments, but a call written by name still needs two:
-          // one used to come back unchanged without calling f, none left nothing on the stack. The
-          // implicit blocks a script is made of (a `{}` body folded with ADD/AND, an argument value)
-          // and the combinators themselves, which also name those implicit blocks, may hold one value.
+          // Named binary folds require two operands. Implicit blocks and combinators allow one.
           const auto combinator = find_basicf(registered_name);
           const bool is_combinator = combinator == basicf::ADD || combinator == basicf::MUL || combinator == basicf::AND ||
                                      combinator == basicf::OR || combinator == basicf::NAND || combinator == basicf::NOR;
@@ -669,9 +651,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
         sys->apply_call_stack_effect<ret_type>(ctx, eff != nullptr ? args_count + 1 : args_count);
         const size_t stack_size = stack_size_with_args - args_count; // size after consuming args, before the result push
         if constexpr (uftype == user_function_type::object) {
-          // Scope-returning functions may be followed by a nested block. If the function
-          // consumed no explicit args, the whole block belongs to the new scope; otherwise
-          // only the remaining child range is compiled in that scope.
+          // Compile remaining children in the returned scope.
           if (offset < args.size() && offset == 1) { // no args
             ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
             constexpr bool supports_nullable = !utils::is_void_v<ret_type> && !std::is_same_v<ret_type, ignore_value> && !is_typeless_v<ret_type>;
@@ -924,8 +904,7 @@ void system::register_function_iter(std::string name, std::vector<std::string> f
         constexpr function_t fs[] = { &useriter_unsafe<f, HT, vf>, &useriter<f, HT, vf> };
         scr->cmds.emplace_back(container::command(fs[size_t(sys->safety())], scope_index));
 
-        // One immediate-data slot per callback, holding that section's end command. They carry a
-        // `jump` fp but are never executed - useriter reads their args and steps over the block.
+        // Store each callback end as immediate data skipped by useriter.
         std::vector<size_t> jumps;
         utils::static_for<args_count>([&](auto) {
           const size_t jump_index = sys->push_basic_function(ctx, scr, basicf::jump, 0);
@@ -957,9 +936,7 @@ void system::register_function_iter(std::string name, std::vector<std::string> f
           sys->scope_exit(ctx, scr, 1);
 
           if constexpr (!utils::is_void_v<value_type>) {
-            // Compare against the stack representation, not the C++ type in the callback signature:
-            // a `std::function<double(city*)>` produces the language's floating-point value, which is
-            // not `double` in every configuration.
+            // Check the callback result against its script stack type.
             constexpr auto value_type_name = utils::type_name<final_stack_el_t<value_type>>();
             if (ctx->top() != value_type_name) throw std::runtime_error(std::format("Function's '{}' child '{}' returns type '{}', but '{}' was expected", curfname, child.name(), ctx->top(), value_type_name));
           }
@@ -1057,8 +1034,7 @@ void system::parse_context::init(const system& sys, container& c) {
   root_type = utils::is_void_v<root_type_t> ? std::string_view() : scope_type_name<root_type_t>();
   unlimited_func_index = 0;
   nest_level = 0;
-  // Per-parse peak trackers (the limits in max_stack_limit / max_saved_limit are NOT reset here so a
-  // caller can tighten them on a freshly-constructed parse_context before parsing).
+  // Reset peaks and retain caller-provided limits.
   max_stack_depth = 0;
   max_child_saved = 0;
   max_child_lists = 0;
@@ -1095,13 +1071,10 @@ container system::parse(std::string_view name, std::string_view text) const {
     ctx.init<RETURN_T, ROOT_T>(*this, scr);
     scr.name = store_string(&scr, name);
     ctx.seed_script(*this, scr);
-    // Raw source stays local: it only feeds normalize/make_script_ast. The container never retains
-    // it — `store_string` builds the compact `scr.source` token pool during the semantic pass.
+    // Keep source local and intern token text separately into the container.
     const auto script_block = std::string_view(text);
 
-    // Path N: tavl lexes/structures/precedences the script (make_script_ast); normalize() turns its
-    // AST into the same rpn block stream the semantic pass consumes. Replaces the old text parser +
-    // shunting-yard path; convert_scope (scope-path splitting) is still used downstream.
+    // Normalize the precedence-aware AST before semantic dispatch.
     tavl::parser tp;
     configure_parser(tp);
     const auto tree = make_script_ast(tp, script_block);
@@ -1146,13 +1119,13 @@ container system::parse(std::string_view name, std::string_view text) const {
 
     finalize_resource_usage(ctx, scr);
     optimize_commands(ctx, scr);
+    scr.prepare_packet_kernels();
 
     scr.build_description_index();
     compact_source_storage(&scr);
 
   } catch (const std::exception& ex) {
-    // Report only after the whole parse has failed. Exceptions raised while trying an overload are
-    // caught by resolve_function and remain ordinary candidate rejections.
+    // Report terminal parse errors after overload trials have completed.
     error(ex.what());
     throw;
   }

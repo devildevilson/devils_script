@@ -1,13 +1,25 @@
 #pragma once
 #include <doctest/doctest.h>
+#include <algorithm>
+#include <bit>
 #include <optional>
 #include <span>
 #include <utility>
 #include <functional>
 #include <tuple>
+#include "devils_script/prng.h"
 #include "devils_script/system.h"
 
 namespace ds = devils_script;
+
+inline double first_roll(const ds::script_container& script, const ds::context& ctx) {
+  const auto site = std::find_if(script.cmds.begin(), script.cmds.end(), [](const auto& cmd) {
+    return ds::find_basicf_by_fp(cmd.fp) == ds::basicf::chance;
+  });
+  REQUIRE(site != script.cmds.end());
+  return ds::prng::prng_normalize(ds::prng::mix_splitmix(ctx.prng_state, std::bit_cast<uint64_t>(site->arg),
+                                                       script.prng_state, ctx.random_stream));
+}
 
 inline double g(const double v1, const double v2, const double v3) noexcept { return v1 + v2 + v3; }
 inline double f(const double v1, const double v2) noexcept { return v1 + v2; }

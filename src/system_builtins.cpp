@@ -1,4 +1,5 @@
 #include "devils_script/system.h"
+#include "packet_math.h"
 
 #include <algorithm>
 #include <bit>
@@ -8,6 +9,25 @@
 #include <limits>
 #include <optional>
 
+// Register built-in operators and implement the lowering and runtime handlers for
+// built-in calls. Arithmetic follows the script number types: integer operations
+// wrap, division returns floating point and narrowing is explicit. Control-flow
+// lowering reconciles branch types and emits checks for missing cases and invalid weights.
+// Packet metadata is attached only to recognized built-in scalar thunks.
+//
+// `execute = script_name` and `execute = { script_name, arg = expr, ... }` resolve
+// a precompiled script whose caller-managed lifetime covers execution. The callee
+// uses the same context with separate operand, argument, saved and list frames.
+// The current scope supplies a declared root, and named inputs are emitted in
+// declared slot order. Bare saved or argument paths bind scalars for write-back.
+// Bare names bind same-named lists by swapping them into and out of the callee frame.
+// Other lists stay local to the callee. Failure unwinds list bindings and retains
+// completed list mutations. Scalar write-back runs only after success.
+//
+// List pipelines preserve the type at each operation and record their callback
+// sections as opcode-relative metadata. A live input list is protected from
+// mutation by its callbacks. Recorded section bounds support optimizer relocation.
+
 namespace devils_script {
 
 #define EPSILON float_equality_epsilon
@@ -15,16 +35,13 @@ namespace devils_script {
 namespace internal {
 using script_uint_t = std::make_unsigned_t<script_int_t>;
 
-// Integer arithmetic wraps, two's complement, like the hardware underneath it. Signed overflow is
-// undefined in C++, so every operation goes through the unsigned type and back - which also gives
-// constant folding a contract it can reproduce exactly at compile time.
+// Use unsigned arithmetic to define script integer wrapping.
 static script_int_t rawaddi(const script_int_t val1, const script_int_t val2) noexcept { return script_int_t(script_uint_t(val1) + script_uint_t(val2)); }
 static script_int_t rawmuli(const script_int_t val1, const script_int_t val2) noexcept { return script_int_t(script_uint_t(val1) * script_uint_t(val2)); }
 static script_int_t rawsubi(const script_int_t val1, const script_int_t val2) noexcept { return script_int_t(script_uint_t(val1) - script_uint_t(val2)); }
 static script_int_t rawposi(const script_int_t val1) noexcept { return +val1; }
 static script_int_t rawnegi(const script_int_t val1) noexcept { return script_int_t(0u - script_uint_t(val1)); }
-// Integer remainder. Division by zero and INT64_MIN % -1 trap in hardware: the first is a script
-// error, the second is answered directly (x % -1 is always 0) rather than left to the CPU.
+// Reject zero and handle the overflowing remainder case directly.
 static script_int_t rawmodi(const script_int_t val1, const script_int_t val2) {
   if (val2 == 0) throw std::runtime_error("Integer remainder by zero");
   if (val2 == -1) return 0;
@@ -71,9 +88,7 @@ static script_float_t rawatan(const script_float_t val1) noexcept { return std::
 static script_float_t rawinc(const script_float_t val1) noexcept { return val1 + 1.0; }
 static script_float_t rawdec(const script_float_t val1) noexcept { return val1 - 1.0; }
 static script_float_t rawinv(const script_float_t val1) noexcept { return 1.0 / val1; }
-// The only way back from floating-point to integer. It is explicit on purpose: `/` always produces
-// a floating-point value, and an implicit narrowing rule would put the silent precision loss this
-// type system just removed straight back in.
+// Keep narrowing explicit. Division always returns a float.
 static script_int_t rawtoint(const script_float_t val1) {
   if (!(val1 >= -9223372036854775808.0 && val1 < 9223372036854775808.0))
     throw std::runtime_error(std::format("'to_int' cannot represent {} as an integer", val1));
@@ -84,9 +99,7 @@ static bool raweqb(const bool val1, const bool val2) noexcept { return val1 == v
 static bool raweqi(const script_int_t val1, const script_int_t val2) noexcept { return val1 == val2; }
 static bool raweqd(const script_float_t val1, const script_float_t val2) noexcept { return std::abs(val1 - val2) < EPSILON; }
 static bool raweqs(const std::string_view& val1, const std::string_view& val2) noexcept { return val1 == val2; }
-// Equality is compiled by hand, so unlike an ordinary call it cannot convert its first operand -
-// by the time both types are known that operand is already buried under the second. Comparing an
-// integer against a floating-point value therefore gets its own opcodes instead of a conversion.
+// Compare mixed types directly because the first operand is below the second.
 static bool raweqid(const script_int_t val1, const script_float_t val2) noexcept { return raweqd(script_float_t(val1), val2); }
 static bool raweqdi(const script_float_t val1, const script_int_t val2) noexcept { return raweqd(val1, script_float_t(val2)); }
 static bool raweq (const element_view& val1, const element_view& val2) noexcept { 
@@ -115,13 +128,91 @@ static script_float_t rawstep(const script_float_t v1, const script_float_t x) n
 static script_float_t rawrndmix1(const script_float_t v1) noexcept { return prng::prng_normalize(prng::mix(uint64_t(pack_float(v1)))); }
 static script_float_t rawrndmix(const script_float_t v1, const script_float_t v2) noexcept { return prng::prng_normalize(prng::mix(uint64_t(pack_float(v1)), uint64_t(pack_float(v2)))); }
 }
+
+namespace detail {
+namespace {
+struct packet_rule { function_t scalar; packet_binding binding; };
+
+template <auto f, packet_write write = packet_write::fold>
+constexpr auto packet_pair(const function_t safe, const function_t unsafe) {
+  const auto fold = write == packet_write::fold ? no_throw_fold<f>(std::make_index_sequence<utils::function_arguments_count<decltype(f)>>{}) : nullptr;
+  return std::array{packet_rule{safe, {&packet_math<f, true, write>, fold}}, packet_rule{unsafe, {&packet_math<f, false, write>, fold}}};
+}
+
+template <auto f>
+constexpr auto operator_pair() {
+  using scope = scope_t<decltype(f)>;
+  static_assert(utils::is_void_v<scope>);
+  return packet_pair<f>(&mathfunc<f, scope, &is_valid<scope>>, &mathfunc_unsafe<f, scope, &is_valid<scope>>);
+}
+
+template <auto f>
+constexpr auto function_pair() {
+  using scope = scope_t<decltype(f)>;
+  static_assert(utils::is_void_v<scope>);
+  return packet_pair<f>(&userfunc<f, scope, &is_valid<scope>>, &userfunc_unsafe<f, scope, &is_valid<scope>>);
+}
+
+template <auto f>
+constexpr auto direct_pair() {
+  return packet_pair<f>(&mathfunc<f>, &mathfunc_unsafe<f>);
+}
+
+template <typename From, typename To>
+To cast_number(const From value) noexcept { return To(value); }
+} // namespace
+
+packet_binding find_packet_binding(const function_t scalar) noexcept {
+  if (scalar == &pushchance) return {&packet_chance, nullptr};
+  if (scalar == &convert<script_int_t, script_float_t> || scalar == &convert_unsafe<script_int_t, script_float_t>) {
+    return {nullptr, &column_fold_for<&cast_number<script_int_t, script_float_t>, 0>};
+  }
+  if (scalar == &convert<bool, script_float_t> || scalar == &convert_unsafe<bool, script_float_t>) {
+    return {nullptr, &column_fold_for<&cast_number<bool, script_float_t>, 0>};
+  }
+  // Match the exact scalar thunk and safety mode to preserve consumer overloads.
+  using namespace internal;
+  static constexpr std::array bindings{
+    operator_pair<&rawaddi>(), operator_pair<&rawmuli>(), operator_pair<&rawsubi>(), operator_pair<&rawmodi>(),
+    operator_pair<&rawadd>(), operator_pair<&rawmul>(), operator_pair<&rawsub>(), operator_pair<&rawdiv>(), operator_pair<&rawmod>(),
+    operator_pair<&rawposi>(), operator_pair<&rawnegi>(), operator_pair<&rawpos>(), operator_pair<&rawneg>(),
+    operator_pair<&rawinc>(), operator_pair<&rawdec>(), operator_pair<&rawnot>(),
+    operator_pair<&rawmorei>(), operator_pair<&rawlessi>(), operator_pair<&rawmoreeqi>(), operator_pair<&rawlesseqi>(),
+    operator_pair<&rawmore>(), operator_pair<&rawless>(), operator_pair<&rawmoreeq>(), operator_pair<&rawlesseq>(),
+    operator_pair<&operator_and>(), operator_pair<&operator_or>(),
+    direct_pair<&raweqb>(), direct_pair<&raweqi>(), direct_pair<&raweqd>(), direct_pair<&raweqid>(), direct_pair<&raweqdi>(),
+    function_pair<&rawaddi>(), function_pair<&rawmuli>(), function_pair<&rawadd>(), function_pair<&rawmul>(),
+    function_pair<&rawmore>(), function_pair<&rawless>(), function_pair<&rawmoreeq>(), function_pair<&rawlesseq>(),
+    function_pair<&rawmaxi>(), function_pair<&rawmini>(), function_pair<&rawabsi>(),
+    function_pair<&rawmax>(), function_pair<&rawmin>(), function_pair<&rawabs>(),
+    function_pair<&rawfloor>(), function_pair<&rawceil>(), function_pair<&rawround>(), function_pair<&rawtrunc>(),
+    function_pair<&rawsqrt>(), function_pair<&rawinversesqrt>(), function_pair<&rawinv>(), function_pair<&rawsign>(),
+    function_pair<&rawsclamp>(), function_pair<&rawstep>(), function_pair<&rawrndmix1>(), function_pair<&rawrndmix>(),
+    packet_pair<&rawadd>(&sum, &sum_unsafe), packet_pair<&rawaddi>(&sumi, &sumi_unsafe),
+    packet_pair<&rawmul>(&mul, &mul_unsafe), packet_pair<&rawnot>(&invb, &invb_unsafe),
+    packet_pair<&rawneg>(&neg, &neg_unsafe), packet_pair<&rawpos>(&pos, &pos_unsafe),
+    packet_pair<&operator_and>(&andbin, &andbin_unsafe),
+    packet_pair<&rawadd, packet_write::replace_first>(&sumsetstack, &sumsetstack_unsafe),
+    packet_pair<&rawmul, packet_write::replace_first>(&mulsetstack, &mulsetstack_unsafe),
+    packet_pair<&rawless, packet_write::push>(&cmplessd2, &cmplessd2_unsafe),
+    packet_pair<&rawlesseq, packet_write::push>(&cmplesseqd2, &cmplesseqd2_unsafe),
+  };
+  if (scalar != nullptr) {
+    for (const auto& pair : bindings) {
+      for (const auto& binding : pair) {
+        if (binding.scalar == scalar) return binding.binding;
+      }
+    }
+  }
+  return {};
+}
+} // namespace detail
+
 #define RFI(func) register_function<&func>
 #define ROI(func) register_operator<&func>
 
 namespace {
-// Marks everything registered inside init_math() / init_basic_functions() as built-in, so constant
-// folding can tell those registrations apart from a consumer's own overloads. Restores the previous
-// value on scope exit, including when a registration raises.
+// Tag built-in registrations for constant folding.
 struct builtin_registration_scope {
   bool* flag;
   bool prev;
@@ -129,14 +220,12 @@ struct builtin_registration_scope {
   ~builtin_registration_scope() noexcept { *flag = prev; }
 };
 
-// Emitted after the last case of a value-producing `switch` without a default: falling through
-// would leave the switch's value missing from the stack.
+// Trap fallthrough in a value-producing switch without a default.
 int64_t switch_no_match(int64_t, context* ctx, const script_container* scr) {
   scr->error_at(ctx, "'switch' found no matching case and has no default case");
 }
 
-// Emitted after each `random` weight. A negative or NaN weight makes every branch test fail, so no
-// branch would run and the block would leave no value.
+// Reject weights that would make selection fail.
 int64_t check_random_weight(int64_t, context* ctx, const script_container* scr) {
   const auto weight = ctx->stack.get<script_float_t>(-1);
   if (!(weight >= script_float_t(0))) scr->error_at(ctx, std::format("'random' weight must be a non-negative number, got {}", weight));
@@ -155,8 +244,7 @@ void system::init_math() {
   ROI(internal::rawdec)("--", { 14, command_data::math_ftype::prefix, command_data::associativity::right });
   ROI(internal::rawmuli)("*", { 12, command_data::math_ftype::binary, command_data::associativity::left });
   ROI(internal::rawmul)("*", { 12, command_data::math_ftype::binary, command_data::associativity::left });
-  // `/` deliberately has no integer overload: division is the one operation where the integer answer
-  // is almost never the intended one, so both operands convert and the result is floating-point.
+  // Division widens integer operands and returns floating point.
   ROI(internal::rawdiv)("/", { 12, command_data::math_ftype::binary, command_data::associativity::left });
   ROI(internal::rawmodi)("%", { 12, command_data::math_ftype::binary, command_data::associativity::left });
   ROI(internal::rawmod)("%", { 12, command_data::math_ftype::binary, command_data::associativity::left });
@@ -255,8 +343,7 @@ static ignore_value remove_from(const thisctxlist& l, const any_stack& val) {
 static script_float_t chance() { return 1; }
 static any_stack randomfn(script_float_t, const element_view&) { return any_stack{}; }
 
-// The command name is passed explicitly by the caller (assert/trace know their own name) — it is no
-// longer looked up from a per-command table, which has been removed.
+// The caller supplies the command name for diagnostics.
 static std::string debug_environment(const context* ctx, const std::string_view fn, const size_t consumed_args) {
   const int64_t scope_index = int64_t(ctx->stack.size()) - int64_t(consumed_args) - 1;
   const auto scope = scope_index >= 0 ? ctx->stack.type(scope_index) : std::string_view();
@@ -276,8 +363,7 @@ static int64_t debug_trace(int64_t, context* ctx, const script_container* scr) {
   ctx->trace(std::format("Script trace @ {}:{}: '{}' ({})", loc.line, loc.column, message, debug_environment(ctx, "trace", 1)));
   return -1;
 }
-// Grow ctx->lists by `arg` fresh empty slots: the sub-script's list frame. Emitted by the execute
-// builtin right before the call when the target uses lists; paired with list_frame_exit afterwards.
+// Append the callee's empty list frame.
 static int64_t list_frame_enter(int64_t arg, context* ctx, const script_container*) {
   ctx->lists.resize(ctx->lists.size() + size_t(arg));
   return 0;
@@ -289,52 +375,34 @@ static int64_t list_frame_exit(int64_t arg, context* ctx, const script_container
   return 0;
 }
 
-// In/out list binding (path B), emitted both BEFORE and AFTER the execute opcode (double-swap, O(1)).
-// `arg` packs (top_off, caller_index): the sub-script's list slot sits `top_off` entries below the
-// end of ctx->lists (independent of any base, since list_frame_enter just appended it), and the
-// caller's list is `caller_index + ctx->list_base`. Both swaps run while ctx->list_base is the
-// CALLER's base — the execute opcode sets and restores its own list_base internally — so the pre-swap
-// moves the caller's contents into the sub's slot and the post-swap moves the sub's mutations back.
+// Swap bound lists in both directions while list_base belongs to the caller.
+// The callee slot is relative to the end of the list vector.
 static int64_t swap_bound_list(int64_t arg, context* ctx, const script_container*) {
   const auto [top_off, caller_index] = unpack2(arg);
   std::swap(ctx->lists[ctx->lists.size() - size_t(top_off)], ctx->lists[size_t(caller_index) + ctx->list_base]);
   return 0;
 }
 
-// Index of the just-returned sub-script's argument frame. The sub's arg slots survive the execute
-// opcode (args are frame-local — no snapshot/restore), so an in/out write-back runs AFTER execute
-// while ctx->arg_base/current_script are the CALLER's: the sub's frame sits at caller_arg_base +
-// caller's arg count. (Bounded by script_arguments_size, guaranteed at parse + by execute's guard.)
+// The callee's retained arguments start after the caller's slots.
 static inline size_t returned_sub_arg_base(const context* ctx, const script_container* scr) {
   return ctx->arg_base + scr->args.size();
 }
 
-// In/out scalar write-back: copy the sub-script's final value of arg slot `sub_slot` (high half of
-// arg) into the caller's saved slot (caller_index + ctx->saved_base). Emitted after execute for a
-// `name = ctx:saved:x` binding.
+// Copy the callee argument back to the caller saved slot.
 static int64_t writeback_arg_to_saved(int64_t arg, context* ctx, const script_container* scr) {
   const auto [sub_slot, caller_index] = unpack2(arg);
   ctx->set_saved(size_t(caller_index) + ctx->saved_base, ctx->get_arg<any_stack>(returned_sub_arg_base(ctx, scr) + size_t(sub_slot)));
   return 0;
 }
 
-// In/out scalar write-back into the caller's arg slot (caller_index + ctx->arg_base). Emitted after
-// execute for a `name = ctx:arg:x` binding.
+// Copy the callee argument back to the caller argument slot.
 static int64_t writeback_arg_to_arg(int64_t arg, context* ctx, const script_container* scr) {
   const auto [sub_slot, caller_index] = unpack2(arg);
   ctx->set_arg(size_t(caller_index) + ctx->arg_base, ctx->get_arg<any_stack>(returned_sub_arg_base(ctx, scr) + size_t(sub_slot)));
   return 0;
 }
 
-// Runs a resolved sub-script in the current context as a script-in-script call. The target sub-script
-// pointer is packed directly into `arg` (caller-owned, outlives the call — same lifetime model as the
-// resolver). The call frame is just base offsets + a little transient state in C++ locals; nothing is
-// copied. The main stack is NOT copied — `ctx->frame_base` is bumped to the live stack top so the
-// sub-script's compiled (zero-based, absolute) stack indices resolve above the parent's frame. Args,
-// saved values and lists are all frame-local via arg_base/saved_base/list_base, so a sub never
-// clobbers the caller's slots and needs no snapshot. The sub-script's arguments (root first when
-// present, then named args in slot order) sit on the stack top; here we move them into args_stack.
-// List-frame append/shrink and in/out swaps/write-backs are handled by the surrounding opcodes.
+// Consume arguments from the stack top and run the callee above the caller's frame.
 static int64_t execute_script(int64_t arg, context* ctx, const script_container* scr) {
   const auto* sub = reinterpret_cast<const script_container*>(static_cast<intptr_t>(arg));
   if (ctx->describing) throw context::description_unavailable{};
@@ -355,20 +423,17 @@ static int64_t execute_script(int64_t arg, context* ctx, const script_container*
   try {
   const size_t nargs = sub->args.size();
 
-  // Arguments are frame-local: the sub's arg frame sits above the caller's, so the caller's slots are
-  // never touched and the sub's final values survive for the in/out write-back opcodes.
+  // Place callee arguments above the caller arguments for later write-back.
   const size_t new_arg_base = ctx->arg_base + scr->args.size();
   if (new_arg_base + nargs > context::script_arguments_size)
     scr->error_at(ctx, std::format("script-in-script argument frame overflow: '{}' needs {} arg slots at base {}, only {} available", sub->get_name(), nargs, new_arg_base, context::script_arguments_size));
   const size_t nsaved = sub->saved.size();
   // Saved values are frame-local: the sub-script's saved frame sits ABOVE the caller's.
   const size_t new_saved_base = ctx->saved_base + scr->saved.size();
-  // Bound against the context's ACTUAL saved-stack size (runtime-configurable via context's ctor),
-  // not the constexpr default — a larger context legitimately holds deeper saved frames.
+  // Check the actual capacity of this context.
   if (new_saved_base + nsaved > ctx->saved_stack.size())
     scr->error_at(ctx, std::format("script-in-script saved-value frame overflow: '{}' needs {} saved slots at base {}, only {} available", sub->get_name(), nsaved, new_saved_base, ctx->saved_stack.size()));
-  // Lists are frame-local: the sub's list frame is the top `nlists` slots of ctx->lists, already
-  // appended by the preceding list_frame_enter opcode (and dropped by list_frame_exit afterwards).
+  // Use the list frame already appended by list_frame_enter.
   const size_t nlists = sub->lists.size();
   const size_t new_list_base = ctx->lists.size() - nlists;
   const size_t saved_list_base = ctx->list_base;
@@ -391,16 +456,14 @@ static int64_t execute_script(int64_t arg, context* ctx, const script_container*
   ctx->arg_base = new_arg_base;      // sub's arg slots sit above the caller's frame
   ctx->saved_base = new_saved_base;  // sub's saved slots sit above the caller's frame
   ctx->list_base = new_list_base;    // sub's lists sit above the caller's in ctx->lists
-  // The sub-script starts with a fresh saved frame: clear its slot types so a read before write is
-  // caught by the usual type check rather than seeing a parent's stale value.
+  // Clear saved types so reads before writes fail the type check.
   for (size_t i = 0; i < nsaved; ++i) ctx->saved_stack._types[new_saved_base + i] = std::string_view();
   ctx->current_index = 0;
   sub->process(ctx);             // process() saves/restores current_script itself
 
   const any_stack result = ctx->_return_value;
 
-  // Restore the parent frame. The sub's arg slots are left as-is (scratch above the caller's frame) so
-  // the in/out write-back opcodes that follow can still read them.
+  // Restore caller offsets and retain callee arguments for write-back.
   ctx->stack._size = base;
   ctx->frame_base = saved_frame_base;
   ctx->arg_base = saved_arg_base;
@@ -424,9 +487,8 @@ static int64_t execute_script(int64_t arg, context* ctx, const script_container*
     ctx->list_base = old_list;
     ctx->_return_value = old_return;
     ctx->stack._size = old_size - sub->args.size();
-    // The compiler emits scalar writebacks, list swaps, then list_frame_exit immediately
-    // after execute. Unwind that list frame even if entry validation or the callee failed.
-    // Completed list mutations are retained; scalar writebacks only happen on success.
+    // Unwind the list frame on failure, retaining completed list mutations.
+    // Skip scalar write-backs when the call fails.
     for (size_t i = old_index + 1; i < scr->cmds.size(); ++i) {
       const auto& cmd = scr->cmds[i];
       if (cmd.fp == &writeback_arg_to_saved || cmd.fp == &writeback_arg_to_arg) continue;
@@ -511,13 +573,7 @@ void system::init_basic_functions() {
     return args.size();
   });
 
-  // Script-in-script call. Syntax: `execute = { script_name, arg1 = expr, ... }` (or
-  // `execute = script_name` with no args). The script name resolves through the system's
-  // script_resolver to a pre-compiled, caller-owned sub-script. Named arguments are matched by
-  // name (and type) to the sub-script's declared `arg:get` arguments; if the sub-script has a root
-  // scope it is fed implicitly from the caller's current scope. The return type is checked against
-  // the caller's context. The matched values are emitted in declared-slot order so the runtime
-  // handler can read them straight off the stack top.
+  // Resolve the target and compile the inputs in declared slot order.
   RFI(internal::executefn)("execute", {}, [](emitter& e, const command_block& args, const std::vector<std::string>&) -> size_t {
     [[maybe_unused]] const auto sys = e.sys; [[maybe_unused]] const auto ctx = e.ctx; [[maybe_unused]] const auto scr = e.scr;
 
@@ -536,8 +592,7 @@ void system::init_basic_functions() {
     const bool has_root = !sub->args.empty() && sub->args[0].name.count == SIZE_MAX;
     const size_t named_base = has_root ? 1 : 0;
 
-    // The sub-script's root (slot 0) is fed implicitly from the caller's current scope: push a copy
-    // of it onto the stack here so it becomes the first argument value the opcode consumes.
+    // Pass the current scope as the first argument when the callee declares a root.
     if (has_root) {
       if (ctx->scope_stack.empty())
         sys->raise_error(std::format("'execute' target '{}' needs root scope '{}' but no scope is active", script_name, sub->args[0].type));
@@ -548,11 +603,7 @@ void system::init_basic_functions() {
       ctx->push(cur_type);
     }
 
-    // Collect provided children. `name = <value>` (args_count 1) is a scalar argument; a bare `name`
-    // (args_count 0) is an in/out LIST binding: the caller's list `ctx:list:name` is bound by name to
-    // the sub-script's same-named list, and the two are double-swapped around the call at runtime so
-    // the sub's mutations land in the caller's list. A sub list left unbound here stays sub-local
-    // scratch (path A).
+    // A named value binds a scalar. A bare name binds a same-named list.
     std::vector<std::pair<std::string_view, command_block>> provided;
     struct list_bind { size_t sub_slot; size_t caller_idx; };
     std::vector<list_bind> list_bindings;
@@ -579,9 +630,7 @@ void system::init_basic_functions() {
           sys->raise_error(std::format("'execute' list '{}' type mismatch: caller holds '{}', target '{}' expects '{}'",
             lname, scr->lists[caller_idx].type, script_name, sub->lists[sub_slot].type));
         }
-        // Forbid binding the list this script is currently iterating (we are inside its pipeline
-        // callback): the sub would mutate the live list mid-iteration, and the running pipeline holds
-        // a reference/iterators into it. list_index_upvalue is SIZE_MAX outside a callback.
+        // Reject bindings to lists with a live iteration.
         if (caller_idx == ctx->list_index_upvalue ||
             std::find(ctx->iterated_lists.begin(), ctx->iterated_lists.end(), caller_idx) != ctx->iterated_lists.end())
           sys->raise_error(std::format("'execute' target '{}' cannot bind list '{}' while it is being iterated", script_name, lname));
@@ -594,10 +643,7 @@ void system::init_basic_functions() {
       provided.emplace_back(child.name(), command_block(child, 1));
     }
 
-    // Detect an in/out scalar: a value that is EXACTLY a bare caller lvalue path `ctx:saved:X` /
-    // `ctx:arg:X` (a single scope-path block whose full name is that path). Such a value is still read
-    // by-value as the sub's input, but after the call the sub's final arg value is written back into
-    // that caller slot. Anything else (a computed expression) is plain by-value.
+    // Only a bare ctx:saved:X or ctx:arg:X path enables scalar write-back.
     const auto inout_target = [](const command_block& v) -> std::optional<std::pair<bool, std::string_view>> {
       if (v.args_count() != 0 || v.size() != 1) return std::nullopt;
       const auto n = v.name();
@@ -631,11 +677,9 @@ void system::init_basic_functions() {
       }
       const auto top = ctx->top();
       if (top != expected) {
-        // An in/out target must round-trip into the same caller slot, so a conversion would corrupt
-        // its stored type — require an exact match instead.
+        // Require an exact type for an in/out slot.
         if (inout) sys->raise_error(std::format("'execute' in/out argument '{}' of '{}' must match type '{}' exactly, got '{}'", arg_name, script_name, expected, top));
-        // Only the registered implicit conversions (integer -> floating point): a double passed for an
-        // integer argument used to be truncated, and out of range it was undefined behaviour.
+        // Use registered implicit conversions for by-value arguments.
         if (!sys->can_convert_implicitly(top, expected))
           sys->raise_error(std::format("'execute' argument '{}' of '{}' expects type '{}', got '{}'", arg_name, script_name, expected, top));
         sys->setup_type_conversion(ctx, scr, top, expected);
@@ -655,19 +699,14 @@ void system::init_basic_functions() {
     if (!type_is_void(ret) && type_is_void(ctx->expected_type))
       sys->raise_error(std::format("'execute' target '{}' returns '{}' but is used in an effect context", script_name, ret));
 
-    // Emit the call as a short opcode sequence. The sub-script pointer is packed straight into the
-    // execute opcode's arg (no side table). When the target uses lists, a list_frame_enter/exit pair
-    // brackets the call to append/drop the sub's list frame, and each in/out binding emits a
-    // swap_bound_list both before and after the execute opcode (double-swap). list_*/swap opcodes have
-    // no net stack effect, so the parse-time stack model only accounts for the execute opcode itself.
+    // Bracket execute and its bindings with a list frame when needed.
     const size_t nlists = sub->lists.size();
     const auto swap_arg = [&](const list_bind& b) { return pack2(int32_t(nlists - b.sub_slot), int32_t(b.caller_idx)); };
 
     if (nlists > 0) scr->cmds.emplace_back(container::command(&internal::list_frame_enter, int64_t(nlists)));
     for (const auto& b : list_bindings) scr->cmds.emplace_back(container::command(&internal::swap_bound_list, swap_arg(b)));
     scr->cmds.emplace_back(container::command(&internal::execute_script, int64_t(reinterpret_cast<intptr_t>(sub))));
-    // In/out scalar write-backs: read while the sub's arg frame is still live (before list_frame_exit,
-    // which is unrelated, but ordering is harmless either way).
+    // Write bound scalars back from the retained argument frame.
     for (const auto& b : scalar_inout)
       scr->cmds.emplace_back(container::command(
         b.is_saved ? &internal::writeback_arg_to_saved : &internal::writeback_arg_to_arg,
@@ -675,9 +714,7 @@ void system::init_basic_functions() {
     for (const auto& b : list_bindings) scr->cmds.emplace_back(container::command(&internal::swap_bound_list, swap_arg(b)));
     if (nlists > 0) scr->cmds.emplace_back(container::command(&internal::list_frame_exit, int64_t(nlists)));
 
-    // Account for the sub-script's transient usage stacked above this frame. At runtime the sub runs
-    // with frame_base = stack_top - nargs, so its peak operand depth is that base plus sub->max_stack;
-    // its saved frame stacks on top of every caller's, tracked as the deepest child for max_saved.
+    // Add the callee's peaks above the caller frame that remains live.
     const size_t exec_base = ctx->stack_types.size() - nargs;
     if (exec_base + sub->max_stack > ctx->max_stack_depth) ctx->max_stack_depth = exec_base + sub->max_stack;
     if (sub->max_saved > ctx->max_child_saved) ctx->max_child_saved = sub->max_saved;
@@ -712,8 +749,7 @@ void system::init_basic_functions() {
       if (cb.name() == custom_description_constant) { offset += cb.size(); cb = command_block(args, offset); }
       offset += sys->parse_arg<1, 1, decltype(&internal::value_or)>(ctx, scr, cb, ctx->expected_type, std::string_view(), {});
     } while (ctx->pop_while_ignore());
-    // Each branch is brought to the result type inside the branch. Converting after the merge point
-    // ran the conversion on whichever branch was taken, reading one type as another.
+    // Convert within each branch so it reaches the merge with the common type.
     sys->convert_top_to(ctx, scr, ctx->expected_type, "'value_or' value");
     const auto second_arg_value_type = ctx->top();
     auto end = e.make_label();
@@ -734,8 +770,7 @@ void system::init_basic_functions() {
     }
     e.bind(end);
 
-    // Both branches now leave the value's type; an untyped context used to get `expected_type`
-    // (an element view) here and reject a perfectly typed comparison.
+    // Return the common type from the branch compiler.
     ctx->pop();
     ctx->push(second_arg_value_type);
 
@@ -1179,10 +1214,7 @@ void system::init_basic_functions() {
     sys->fold_block(ctx, scr, args, basicf::invalid);
     sys->scope_exit(ctx, scr, 1);
 
-    // `ctx:saved:x`, `ctx:arg:x` and `ctx:list:x` compile to a single read that takes the context
-    // from `context*` directly, so the object this block pushed is never read and neither it nor its
-    // unwind has to run. Hand the shape to the peephole rather than skipping the push here: the
-    // stream stays executable as emitted, which is what the optimizer is tested against.
+    // Record the unused context scope for the optimizer. The emitted sequence runs as-is.
     const size_t unwind = scr->cmds.size() - 1;
     if (unwind > ctx_cmd + 1 && find_basicf_by_fp(scr->cmds[unwind].fp) == basicf::erase) {
       size_t reads = 0;
@@ -1194,8 +1226,7 @@ void system::init_basic_functions() {
           case basicf::pushlist:
             ++reads;
             break;
-          // A description placeholder can leave a jump onto the next command between the read and
-          // the unwind; it touches no stack slot, so it does not keep the pushed context alive.
+          // Skip the description jump when identifying the dead scope shape.
           case basicf::jump:
             only_reads_and_fallthrough = size_t(scr->cmds[i].arg) == i + 1;
             break;
@@ -1221,9 +1252,7 @@ void system::init_basic_functions() {
     if (index >= scr->saved.size()) {
       sys->raise_error(std::format("Trying to load unsaved value '{}'", child.name()));
     } else {
-      // The slot's type does not have to match the block exactly - a saved integer read in a
-      // floating-point block converts like any other value. Requiring equality here used to be
-      // harmless only because every numeric literal was a double.
+      // Allow registered conversions on saved reads.
       if (!type_is_any_type(ctx->expected_type) && nextblock.empty() &&
           scr->saved[index].type != ctx->expected_type &&
           !sys->can_convert_implicitly(scr->saved[index].type, ctx->expected_type))
@@ -1236,8 +1265,7 @@ void system::init_basic_functions() {
     const size_t desc_start = scr->block_descs.size();
 
     ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
-    // dispatch_node, like `arg`: folding would compile only the children of the next path element
-    // and drop the element itself, so `ctx:saved:x.liege:id` read `id` of x, not of x's liege.
+    // Dispatch the next scope-path element itself before its children.
     sys->dispatch_node(ctx, scr, nextblock);
     sys->scope_exit(ctx, scr, 1);
 
@@ -1353,9 +1381,7 @@ void system::init_basic_functions() {
 
       const auto top = ctx->top();
 
-      // Match an EXISTING argument by name (find_arg, not find_saved — args and saved are separate
-      // tables) so re-setting an arg the script already reads updates that slot instead of creating a
-      // duplicate; only push a fresh arg when the name is genuinely new.
+      // Reuse a matching argument slot before declaring one.
       size_t index = scr->find_arg(child.name());
       if (index >= scr->args.size()) {
         scr->args.push_back({ sys->store_string(scr, child.name()), top });
@@ -1380,8 +1406,7 @@ void system::init_basic_functions() {
     if (ctx->scope_stack.size() < 1) throw std::runtime_error(std::format("Context does not contain scope to save!"));
     const size_t scope_index = ctx->scope_stack[ctx->scope_stack.size() - 1];
     const auto type = ctx->stack_types[scope_index];
-    // An argument slot: looked up among the arguments, not the saved values (the indexes of the two
-    // tables have nothing to do with each other).
+    // Look up this name in the argument table.
     size_t index = scr->find_arg(child.name());
     if (index >= scr->args.size()) {
       scr->args.push_back({ sys->store_string(scr, child.name()), type });
@@ -1494,8 +1519,7 @@ void system::init_basic_functions() {
         ctx->push(input_type);
         ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
         {
-          // Mark this list as "being iterated" for the duration of the per-element callback, so
-          // nothing inside it (a list op, `add_to`, an `execute` binding) can change the live list.
+          // Mark the live list so callbacks cannot mutate it.
           push_list_index_upvalue pliu(ctx, index);
           struct iterating {
             std::vector<size_t>& lists;
@@ -1508,8 +1532,7 @@ void system::init_basic_functions() {
         sys->scope_exit(ctx, scr, 1);
 
         if (ctx->stack_types.size() <= before) sys->raise_error(std::format("List pipeline body '{}' produced no value", body.name()));
-        // An integer list sums, compares and averages through the registered integer -> floating
-        // point conversion; it used to be rejected outright.
+        // Widen integer elements for floating-point list operations.
         if (!type_is_any_type(expected) && ctx->top() != expected && sys->can_convert_implicitly(ctx->top(), expected))
           sys->setup_type_conversion(ctx, scr, ctx->top(), expected);
         const auto result_type = ctx->top();
@@ -1578,11 +1601,7 @@ void system::init_basic_functions() {
           offset += def.size();
         }
 
-        // Emit the op + three immediate-data slots; the metadata (callback ranges, resume point,
-        // input element type) is backpatched into those slots once the sections are compiled — no
-        // side table. Offsets are stored relative to the opcode's own cmd index (op_cmd).
-        // Element type at this op: fed to its callback, checked by add_to, pushed by first/last. A later
-        // `map` changes the list's type, so the final type is not the type every op sees.
+        // Backpatch three metadata slots with opcode-relative bounds and the input type at this op.
         auto input_type_at_op = scr->lists[index].type;
         const size_t op_cmd = scr->cmds.size();
         scr->cmds.emplace_back(container::command(&list_pipeline, pack2(int32_t(kind), int32_t(index))));
@@ -1619,8 +1638,7 @@ void system::init_basic_functions() {
         const size_t end_abs = scr->cmds.size();
         scr->cmds[op_cmd + 1].arg = pack2(int32_t(value_start ? value_start - op_cmd : 0), int32_t(value_end ? value_end - op_cmd : 0));
         scr->cmds[op_cmd + 2].arg = pack2(int32_t(default_start ? default_start - op_cmd : 0), int32_t(end_abs - op_cmd));
-        // The four section bounds are stored relative to the opcode, so the peephole has to know
-        // both which half holds them and what they are relative to.
+        // Record the relative section fields for command relocation.
         sys->record_cmd_index(ctx, op_cmd + 1, 1, op_cmd, true);
         sys->record_cmd_index(ctx, op_cmd + 1, 2, op_cmd, true);
         sys->record_cmd_index(ctx, op_cmd + 2, 1, op_cmd, true);

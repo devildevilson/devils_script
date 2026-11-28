@@ -2,6 +2,13 @@
 
 #include "devils_script/type_traits.h"
 
+// Deterministic random state and mixing primitives for scripts.
+//
+// The SplitMix and xoshiro helpers advance explicit state values. The one-shot hash helpers
+// combine caller-supplied keys without advancing a shared stream. Normalization maps the
+// high bits of a mixed value to a double in [0, 1). The PRNG declarations document the
+// generators' provenance.
+
 namespace devils_script {
 namespace prng {
 
