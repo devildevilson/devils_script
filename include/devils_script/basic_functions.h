@@ -116,5 +116,9 @@ int64_t list_pipeline(int64_t, context*, const script_container*);
 int64_t list_op_data(int64_t, context*, const script_container*);
 // Push the command name so on_effect can read it from the stack.
 int64_t push_command_name(int64_t, context*, const script_container*);
+// Replace an invalid element on top (a skipped `?=` call) with an empty string, for a string argument.
+int64_t invalid_to_empty_string(int64_t, context*, const script_container*);
+// Replace an invalid element on top (a block skipped by its condition) with bool(arg).
+int64_t invalid_to_bool(int64_t, context*, const script_container*);
 
 }

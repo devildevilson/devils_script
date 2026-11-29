@@ -113,6 +113,9 @@ struct context {
   uint64_t callback_calls = 0;
   void* userptr;
   const script_container* current_script;
+  // Set by `execute` for the one process() call that enters its callee's frame. Any other process()
+  // on a context that is already running a script is rejected.
+  const script_container* entering_script = nullptr;
   std::function<void(const std::string&)> trace;
 
   // Internal evaluation mode propagated through script callbacks and execute.
@@ -359,11 +362,18 @@ void context::set_return(const T& val) {
 template <typename R, typename Arg>
 R script_function<R(Arg)>::operator()(Arg in) const {
   if (!*this) throw std::runtime_error("Trying to call empty script_function");
-  ctx->stack.push(in);
-  container_view v(scr, start, end);
-  v.process(ctx);
-  if constexpr (!utils::is_void_v<R>) {
-    return ctx->stack.safe_pop<R>();
+  // Restore the stack if the callback throws: the native caller may catch it and continue.
+  const size_t base = ctx->stack.size();
+  try {
+    ctx->stack.push(in);
+    container_view v(scr, start, end);
+    v.process(ctx);
+    if constexpr (!utils::is_void_v<R>) {
+      return ctx->stack.safe_pop<R>();
+    }
+  } catch (...) {
+    ctx->stack.resize(base);
+    throw;
   }
 }
 

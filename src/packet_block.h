@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -12,7 +13,9 @@
 // A region consumes the values it produces itself. The planner models the VM stack with typed
 // column indices and records the values that remain live at the exit. Typed loads, constants,
 // chance, and nonthrowing folds can share a region. A jump or an opaque or fallible operation
-// hands control back to the instruction scheduler. Public bytecode and type metadata are
+// hands control back to the instruction scheduler. A rooted script starts with `pushroot` and ends
+// with an `erase` of that slot before `pushreturn`; when nothing in between reads the root, the
+// region takes both in and only checks the root's type, so the whole script is one region. Public bytecode and type metadata are
 // checked against the prepared plan before reuse.
 //
 // Execution gathers only the active rows and validates their inputs and stack capacity before
@@ -25,7 +28,7 @@ namespace devils_script::detail {
 // Bound per-packet scratch independently of script length.
 constexpr size_t packet_block_columns = 16;
 
-enum class column_source : uint8_t { constant, argument, saved, chance, fold, result };
+enum class column_source : uint8_t { constant, argument, saved, chance, fold, result, root, drop_root };
 
 struct column_instruction {
   script_container::command scalar;
@@ -64,10 +67,24 @@ inline std::shared_ptr<const packet_block_plan> prepare_packet_blocks(const scri
     std::array<uint8_t, packet_block_columns> stack;
     size_t depth = 0;
     size_t math_count = 0;
+    bool root_live = false;   // the root slot sits under the columns and is pushed by no one
     for (size_t pc = begin; pc < script.cmds.size() && block.code.size() < packet_block_columns; ++pc) {
       const auto& scalar = script.cmds[pc];
       column_instruction op{scalar};
       op.dst = uint8_t(block.code.size());
+      if (scalar.fp == &pushroot && block.code.empty()) {
+        op.source = column_source::root;
+        root_live = true;
+        block.peak = 1;
+        block.code.push_back(op);
+        continue;
+      }
+      if (scalar.fp == &erase && root_live && scalar.arg == 0) {   // pushroot comes first: the root is slot 0
+        op.source = column_source::drop_root;
+        root_live = false;
+        block.code.push_back(op);
+        continue;
+      }
       if (const auto* fold = folds[pc]) {
         if (depth < fold->arity) break;
         const auto input = stack.data() + depth - fold->arity;
@@ -106,10 +123,10 @@ inline std::shared_ptr<const packet_block_plan> prepare_packet_blocks(const scri
       }
       if (op.kind == column_kind::invalid) break;
       stack[depth++] = op.dst;
-      block.peak = std::max(block.peak, depth);
+      block.peak = std::max(block.peak, depth + size_t(root_live));
       block.code.push_back(op);
     }
-    if (math_count == 0 || block.code.size() < 3) {
+    if (math_count == 0 || block.code.size() < 3 || root_live) {
       ++begin;
       continue;
     }
@@ -135,6 +152,11 @@ inline const packet_block* find_packet_block(const packet_block_plan* plan, cons
     if (op.source == column_source::saved && column_kind_for(script.saved, scalar.arg) != op.kind) return nullptr;
   }
   return &*it;
+}
+
+// Type tags usually share the address of their type_name<T>() literal; compare that first, then bytes.
+inline bool same_type_name(const std::string_view a, const std::string_view b) noexcept {
+  return a.size() == b.size() && (a.data() == b.data() || std::memcmp(a.data(), b.data(), a.size()) == 0);
 }
 
 template <typename Function>
@@ -166,6 +188,21 @@ inline bool run_packet_block(const packet_block& block, const script_container& 
     if (used > capacity || block.peak > capacity - used) return false;
     active[count++] = ctx;
   }
+  // The root ops stand for pushroot's type check and for an erase of exactly that slot.
+  for (const auto& op : block.code) {
+    if (op.source == column_source::root) {
+      const auto expected = script.args.empty() ? std::string_view() : script.args[0].type;
+      if (!expected.empty() && !type_is_any_type(expected)) {
+        for (size_t i = 0; i < count; ++i) {
+          if (!same_type_name(active[i]->arg_type(int64_t(active[i]->arg_base)), expected)) return false;
+        }
+      }
+    } else if (op.source == column_source::drop_root) {
+      for (size_t i = 0; i < count; ++i) {
+        if (op.scalar.arg + int64_t(active[i]->frame_base) != int64_t(active[i]->stack.size())) return false;
+      }
+    }
+  }
 
   std::array<packet_column, packet_block_columns> columns;
   // Preflight inputs so malformed rows retain normal VM diagnostics and stack state.
@@ -179,7 +216,7 @@ inline bool run_packet_block(const packet_block& block, const script_container& 
         const auto& stack = arguments ? ctx.args_stack : ctx.saved_stack;
         const auto base = arguments ? ctx.arg_base : ctx.saved_base;
         const auto slot = size_t(op.scalar.arg);
-        if (base >= stack.size() || slot >= stack.size() - base || !stack.is<T>(int64_t(base + slot))) return false;
+        if (base >= stack.size() || slot >= stack.size() - base || !same_type_name(stack._types[base + slot], utils::type_name<T>())) return false;
         column[i] = stack.get<T>(int64_t(base + slot));
       }
       return true;
@@ -209,7 +246,9 @@ inline bool run_packet_block(const packet_block& block, const script_container& 
         });
         break;
       case column_source::argument:
-      case column_source::saved: break;
+      case column_source::saved:
+      case column_source::root:
+      case column_source::drop_root: break;
     }
   }
   for (const auto slot : block.outputs) {

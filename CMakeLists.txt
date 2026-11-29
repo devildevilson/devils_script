@@ -29,6 +29,11 @@ set(DS_BATCH_SIZE "64" CACHE STRING "Maximum number of rows in an independent sc
 if (NOT DS_BATCH_SIZE MATCHES "^[1-9][0-9]*$")
   message(FATAL_ERROR "DS_BATCH_SIZE must be a positive integer (got '${DS_BATCH_SIZE}')")
 endif()
+# The batch executor keeps per-lane scratch on the C++ stack (about 8 KiB per 64 lanes for a column
+# region); past 1024 lanes that no longer fits small thread stacks.
+if (DS_BATCH_SIZE GREATER 1024)
+  message(FATAL_ERROR "DS_BATCH_SIZE must be at most 1024 (got '${DS_BATCH_SIZE}')")
+endif()
 
 # MSVC runtime: default to the DLL runtime (replaces the hand-written /MD /MDd). Guarded so a
 # consumer embedding devils_script can pick the static runtime instead.
@@ -93,6 +98,12 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(tavl)
 
+# Under -fsanitize GCC rejects reflect's self-test static_asserts (function-pointer comparisons are not
+# constant expressions there). NTEST is reflect's own switch for skipping them.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+  target_compile_definitions(tavl PUBLIC NTEST)
+endif()
+
 set(HDR_LIST
   include/devils_script/type_traits.h
   include/devils_script/context.h
@@ -145,6 +156,9 @@ if (DS_BUILD_EXAMPLES)
 
   add_executable (devils_script_example_arithmetic_types examples/arithmetic_types.cpp)
   target_link_libraries(devils_script_example_arithmetic_types devils_script devils_script_options)
+
+  add_executable (devils_script_example_sdf_fields examples/sdf_fields.cpp)
+  target_link_libraries(devils_script_example_sdf_fields devils_script devils_script_options)
 endif()
 
 if (DS_BUILD_TESTS)
@@ -160,6 +174,7 @@ if (DS_BUILD_TESTS)
   add_executable (devils_script_tests
     tests/audit.cpp
     tests/audit2.cpp
+    tests/audit3.cpp
     tests/optimizer.cpp
     tests/numbers.cpp
     tests/sequencing.cpp
@@ -176,6 +191,9 @@ if (DS_BUILD_TESTS)
     tests/execute.cpp)
   target_link_libraries(devils_script_tests devils_script devils_script_options doctest::doctest)
   add_test(NAME devils_script_tests COMMAND devils_script_tests)
+  if (DS_BUILD_EXAMPLES)
+    add_test(NAME devils_script_example_sdf_fields COMMAND devils_script_example_sdf_fields)
+  endif()
   FetchContent_GetProperties(reflect)
   add_test(NAME devils_script_compile_fail COMMAND ${CMAKE_COMMAND}
     -S ${CMAKE_CURRENT_SOURCE_DIR}/tests/compile_fail
@@ -195,6 +213,7 @@ if (DS_BUILD_TESTS)
     -B ${CMAKE_CURRENT_BINARY_DIR}/bits32
     -DCMAKE_BUILD_TYPE=$<IF:$<CONFIG:Debug>,Debug,Release>
     -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+    "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
     -DDS_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
     -DTAVL_SOURCE_DIR=${tavl_SOURCE_DIR}
     -DREFLECT_SOURCE_DIR=${reflect_SOURCE_DIR}
@@ -215,4 +234,7 @@ if (DS_BUILD_TESTS)
 
   add_executable(devils_script_process_bench tests/process_bench.cpp)
   target_link_libraries(devils_script_process_bench devils_script devils_script_options)
+
+  add_executable(devils_script_batch_bench tests/batch_bench.cpp)
+  target_link_libraries(devils_script_batch_bench devils_script devils_script_options)
 endif()

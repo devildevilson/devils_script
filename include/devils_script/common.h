@@ -23,6 +23,11 @@
 //
 // This header also defines the built-in opcode IDs, scope validity checks and type-erased
 // value wrappers used for saved values, arguments, iterators and descriptions.
+//
+// Object values are compared (`==`, `switch`, `is_in`, `remove_from`) with the type's operator==
+// when it has one, otherwise by their bytes, padding included. Types in the signatures of registered
+// functions, operators and iterators are recorded on registration; register_equality covers a type
+// that reaches scripts only as a context argument. The table is process-wide, keyed by type name.
 
 namespace devils_script {
 namespace detail {
@@ -65,7 +70,9 @@ constexpr script_float_t unpack_float(const int64_t arg) noexcept {
 // Floating-point equality, folding and switch share this tolerance.
 inline constexpr script_float_t float_equality_epsilon = script_float_t(0.000001);
 
-// Skipped value: 0 invalid handle, 1 false, 2 float zero, 3 integer zero.
+// Skipped value: 0 invalid handle, 1 false, 2 float zero, 3 integer zero; nullable_guard_none when
+// the skipped body yields no value.
+inline constexpr int32_t nullable_guard_none = 4;
 int32_t nullable_guard_mode(const std::string_view expected_type) noexcept;
 
 // Parse decimal and 0x/0o/0b integers. Overflow remains an integer error.
@@ -239,6 +246,28 @@ constexpr std::string_view custom_description_constant = "custom_description";
 
 template <typename T>
 constexpr bool valid_stack_el_type_v = (sizeof(utils::void_or_t<std::remove_cvref_t<T>>) <= MAXIMUM_STACK_VAL_SIZE && std::is_trivially_copyable_v<utils::void_or_t<std::remove_cvref_t<T>>>);
+
+// `f != nullptr` for a function-pointer template argument. GCC under -fsanitize does not fold that
+// comparison for an inline function; comparing template arguments for identity it does.
+template <auto f>
+inline constexpr bool fn_is_set = !std::is_same_v<std::integral_constant<decltype(f), f>, std::integral_constant<decltype(f), decltype(f)(nullptr)>>;
+
+// Object equality (see the header): operator== where the type has one, bytes otherwise.
+using equality_fn_t = bool (*)(const char*, const char*);
+namespace detail {
+template <typename T>
+bool stack_values_equal(const char* a, const char* b) { return load_stack_bytes<T>(a) == load_stack_bytes<T>(b); }
+void record_equality(std::string_view type, equality_fn_t fn);
+}
+bool stack_values_equal(std::string_view type, const char* a, const char* b);
+
+template <typename T>
+void register_equality() {
+  using U = std::remove_cvref_t<T>;
+  if constexpr (!utils::is_void_v<U> && valid_stack_el_type_v<U> && !std::is_arithmetic_v<U> && !std::is_enum_v<U> &&
+                !std::is_pointer_v<U> && !std::is_same_v<U, std::string_view> && std::equality_comparable<U>)
+    detail::record_equality(utils::type_name<U>(), &detail::stack_values_equal<U>);
+}
 
 bool type_is_ignore(const std::string_view& type) noexcept;
 bool type_is_void(const std::string_view& type) noexcept;

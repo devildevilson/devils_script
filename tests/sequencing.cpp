@@ -133,14 +133,6 @@ void register_numeric_scope(ds::system& sys) {
   sys.register_function<&right_int>("j");
 }
 
-size_t packet_kernel_count(const ds::script_container& script) {
-  size_t count = 0;
-  for (size_t i = 0; i < script.cmds.size(); ++i) {
-    count += script.has_packet_kernel(i);
-  }
-  return count;
-}
-
 void process_independent_batches(const ds::script_container& script, const std::span<ds::context* const> rows) {
   constexpr auto width = ds::script_container::max_independent_batch_size;
   for (size_t start = 0; start < rows.size(); start += width) {
@@ -177,15 +169,15 @@ TEST_CASE("independent batch masks cover every configured lane") {
   CHECK_THROWS_WITH(script.process_batch(rows, ds::batch_order::independent), doctest::Contains("limit is"));
 }
 
-TEST_CASE("packet blocks retain intermediate columns across bytecode instructions") {
+TEST_CASE("batch regions retain intermediate columns across bytecode instructions") {
   ds::system sys;
   sys.init_basic_functions();
   sys.init_math();
   sys.register_function<&twice>("host_twice");
   auto script = sys.parse<double, void>("columns", "ctx:arg:a * 2.0 + ctx:arg:b").strip_description();
-  REQUIRE(script.has_packet_block(0));
+  REQUIRE(script.has_batch_region(0));
   const auto host = sys.parse<double, void>("host boundary", "host_twice(ctx:arg:a * 2.0 + ctx:arg:b)");
-  REQUIRE(host.has_packet_block(0));
+  REQUIRE(host.has_batch_region(0));
   ds::context a, b;
   const std::array rows{&a, &b};
   for (const auto* program : {static_cast<const ds::script_container*>(&script), static_cast<const ds::script_container*>(&host)}) {
@@ -204,13 +196,77 @@ TEST_CASE("packet blocks retain intermediate columns across bytecode instruction
   for (auto& cmd : script.cmds) {
     if (ds::find_basicf_by_fp(cmd.fp) == ds::basicf::pushvalue) cmd.arg = ds::pack_float(5.0);
   }
-  CHECK_FALSE(script.has_packet_block(0));
+  CHECK_FALSE(script.has_batch_region(0));
   process_independent_batches(script, rows);
   CHECK(a.get_return<double>() == 22.0);
   CHECK(b.get_return<double>() == -18.0);
 }
 
-TEST_CASE("packet blocks access only active rows and preserve scalar diagnostics") {
+TEST_CASE("a rooted script that never reads its root is one batch region") {
+  for (const bool safe : {true, false}) {
+    for (const bool optimize : {true, false}) {
+      CAPTURE(safe);
+      CAPTURE(optimize);
+      ds::system sys;
+      if (!safe) sys.toggle_safety();
+      if (!optimize) sys.toggle_optimizations();
+      sys.init_basic_functions();
+      sys.init_math();
+      register_numeric_scope(sys);
+      const auto script = sys.parse<double, numeric_scope>("rooted", "ctx:arg:x * 2.0 + ctx:arg:y / 4.0 - 1.0");
+      CHECK(script.has_batch_region(0) == optimize);   // unoptimized, each ctx:arg read sits in a context push
+      const numeric_row data[] = {{1, 2, 0, 0}, {3, 4, 0, 0}, {5, 6, 0, 0}};
+      std::array<ds::context, 3> batch, scalar;
+      const auto prepare = [&](ds::context& ctx, const size_t i) {
+        ctx.set_arg(0, numeric_scope{&data[i]});
+        ctx.set_arg(script.find_arg("x"), double(i) + 0.5);
+        ctx.set_arg(script.find_arg("y"), double(i) * 3.0);
+      };
+      for (size_t i = 0; i < batch.size(); ++i) { prepare(batch[i], i); prepare(scalar[i], i); }
+      const std::array rows{&batch[0], &batch[1], &batch[2]};
+      process_independent_batches(script, rows);
+      for (size_t i = 0; i < batch.size(); ++i) {
+        CAPTURE(i);
+        scalar[i].clear();
+        prepare(scalar[i], i);
+        script.process(&scalar[i]);
+        CHECK(batch[i].get_return<double>() == scalar[i].get_return<double>());
+        CHECK(batch[i].stack.size() == 0);
+      }
+
+      // A row whose root has the wrong type takes the scalar path and fails like process() does.
+      for (size_t i = 0; i < batch.size(); ++i) { batch[i].clear(); prepare(batch[i], i); }
+      batch[1].set_arg(0, 7.0);
+      std::string expected;
+      try { ds::context probe; probe.set_arg(0, 7.0); probe.set_arg(script.find_arg("x"), 1.0); probe.set_arg(script.find_arg("y"), 1.0); script.process(&probe); }
+      catch (const std::exception& e) { expected = e.what(); }
+      if (safe) {
+        REQUIRE_FALSE(expected.empty());
+        CHECK_THROWS_WITH(process_independent_batches(script, rows), expected.c_str());
+        CHECK(batch[0].get_return<double>() == scalar[0].get_return<double>());
+      }
+    }
+  }
+  // The root is read: the region cannot take pushroot in, and the result still matches.
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  register_numeric_scope(sys);
+  const auto reads = sys.parse<double, numeric_scope>("reads root", "a + ctx:arg:x * 2.0 + ctx:arg:x");
+  CHECK_FALSE(reads.has_batch_region(0));
+  const numeric_row data[] = {{1, 2, 0, 0}, {3, 4, 0, 0}};
+  ds::context first, second;
+  first.set_arg(0, numeric_scope{&data[0]});
+  first.set_arg(reads.find_arg("x"), 1.0);
+  second.set_arg(0, numeric_scope{&data[1]});
+  second.set_arg(reads.find_arg("x"), 2.0);
+  const std::array rows{&first, &second};
+  process_independent_batches(reads, rows);
+  CHECK(first.get_return<double>() == 4.0);
+  CHECK(second.get_return<double>() == 9.0);
+}
+
+TEST_CASE("batch regions access only active rows and preserve scalar diagnostics") {
   ds::system sys;
   sys.init_basic_functions();
   sys.init_math();
@@ -220,7 +276,7 @@ TEST_CASE("packet blocks access only active rows and preserve scalar diagnostics
     chance + 10.0
   })ds");
   size_t blocks = 0;
-  for (size_t i = 0; i < script.cmds.size(); ++i) blocks += script.has_packet_block(i);
+  for (size_t i = 0; i < script.cmds.size(); ++i) blocks += script.has_batch_region(i);
   REQUIRE(blocks >= 3);
   std::array<ds::context, 4> frames;
   const std::array rows{&frames[0], &frames[1], &frames[2], &frames[3]};
@@ -257,7 +313,7 @@ TEST_CASE("packet blocks access only active rows and preserve scalar diagnostics
   CHECK(rows[2]->stack.safe_get<double>() == scalar.stack.safe_get<double>());
 }
 
-TEST_CASE("packet blocks read typed saved values after scalar writes") {
+TEST_CASE("batch regions read typed saved values after scalar writes") {
   ds::system sys;
   sys.init_basic_functions();
   sys.init_math();
@@ -266,7 +322,7 @@ TEST_CASE("packet blocks read typed saved values after scalar writes") {
     (ctx:saved:count + 1) * 2.0 + ctx:arg:b
   })ds");
   size_t blocks = 0;
-  for (size_t i = 0; i < script.cmds.size(); ++i) blocks += script.has_packet_block(i);
+  for (size_t i = 0; i < script.cmds.size(); ++i) blocks += script.has_batch_region(i);
   REQUIRE(blocks == 2);
   ds::context first, second;
   const std::array rows{&first, &second};
@@ -278,7 +334,7 @@ TEST_CASE("packet blocks read typed saved values after scalar writes") {
   CHECK(second.get_return<double>() == -5.5);
 }
 
-TEST_CASE("typed packet kernels match resolved scalar arithmetic and comparison") {
+TEST_CASE("typed batch kernels match resolved scalar arithmetic and comparison") {
   const auto nan = std::numeric_limits<double>::quiet_NaN();
   const auto inf = std::numeric_limits<double>::infinity();
   const numeric_row data[] = {
@@ -305,7 +361,6 @@ TEST_CASE("typed packet kernels match resolved scalar arithmetic and comparison"
       for (const auto formula : {"a * 2.0 + b / 3.0 % 5.0", "min(a, b)", "a * b", "value_or = { i < j, a * 2.0 + b, a - b }"}) {
         CAPTURE(std::string_view(formula));
         const auto script = sys.parse<double, numeric_scope>("arithmetic", formula).strip_description();
-        CHECK(packet_kernel_count(script) >= 1);
         process_independent_batches(script, rows);
         for (size_t i = 0; i < rows.size(); ++i) {
           CAPTURE(i);
@@ -322,7 +377,6 @@ TEST_CASE("typed packet kernels match resolved scalar arithmetic and comparison"
       for (const auto formula : {"i == j", "i != j", "a == b", "a != b", "i < j and a >= b", "i + j < i - j"}) {
         CAPTURE(std::string_view(formula));
         const auto script = sys.parse<bool, numeric_scope>("comparison", formula);
-        CHECK(packet_kernel_count(script) >= 1);
         process_independent_batches(script, rows);
         for (auto* row : rows) {
           const bool actual = row->get_return<bool>();
@@ -334,13 +388,12 @@ TEST_CASE("typed packet kernels match resolved scalar arithmetic and comparison"
   }
 }
 
-TEST_CASE("packet arithmetic faults respect branch masks and input order") {
+TEST_CASE("batch arithmetic faults respect branch masks and input order") {
   ds::system sys;
   sys.init_basic_functions();
   sys.init_math();
   register_numeric_scope(sys);
   const auto script = sys.parse<int64_t, numeric_scope>("remainder", "value_or = { i > 0, i % j, 42 }");
-  CHECK(packet_kernel_count(script) == 2);
   const numeric_row data[] = {{0, 0, 7, 3}, {0, 0, 0, 0}, {0, 0, 7, 0}, {0, 0, 8, 3}};
   std::array<ds::context, std::size(data)> frames;
   std::array<ds::context*, std::size(data)> rows;
@@ -359,14 +412,13 @@ TEST_CASE("packet arithmetic faults respect branch masks and input order") {
   CHECK(rows[3]->get_return<int64_t>() == 2);
 }
 
-TEST_CASE("packet planning respects operators registered by the caller") {
+TEST_CASE("batch planning respects operators registered by the caller") {
   ds::system sys;
   sys.init_basic_functions();
   sys.register_operator<&custom_add>("+", {11, ds::system::command_data::math_ftype::binary,
                                                 ds::system::command_data::associativity::left});
   register_numeric_scope(sys);
   const auto script = sys.parse<double, numeric_scope>("custom add", "a + b");
-  CHECK(packet_kernel_count(script) == 0);
   const numeric_row data[] = {{2, 3, 0, 0}, {3, 4, 0, 0}};
   ds::context first, second;
   first.set_arg(0, numeric_scope{&data[0]});
@@ -375,15 +427,27 @@ TEST_CASE("packet planning respects operators registered by the caller") {
   process_independent_batches(script, rows);
   CHECK(first.get_return<double>() == 55.0);
   CHECK(second.get_return<double>() == 57.0);
+
+  // Typed loads would make this a column region; the caller's `+` must not become the builtin fold.
+  const auto loads = sys.parse<double, void>("custom add on arguments", "ctx:arg:x + ctx:arg:y");
+  ds::context third, fourth;
+  third.set_arg(loads.find_arg("x"), 2.0);
+  third.set_arg(loads.find_arg("y"), 3.0);
+  fourth.set_arg(loads.find_arg("x"), 3.0);
+  fourth.set_arg(loads.find_arg("y"), 4.0);
+  const std::array arg_rows{&third, &fourth};
+  process_independent_batches(loads, arg_rows);
+  CHECK(third.get_return<double>() == 55.0);
+  CHECK(fourth.get_return<double>() == 57.0);
 }
 
-TEST_CASE("packet scheduling skips inactive commands and reports the first failing input") {
+TEST_CASE("batch scheduling skips inactive commands and reports the first failing input") {
   ds::system sys;
   sys.init_basic_functions();
   sys.init_math();
   sys.register_function<&id>("id");
   sys.register_function<&fail>("fail");
-  const auto script = sys.parse<double, scope>("packet errors", R"ds(select = {
+  const auto script = sys.parse<double, scope>("batch errors", R"ds(select = {
     { condition = id == 3, fail = 30 }
     { condition = id == 2, fail = 20 }
     { 1.0 }
@@ -403,13 +467,13 @@ TEST_CASE("packet scheduling skips inactive commands and reports the first faili
   CHECK_THROWS_AS(script.process_batch(duplicate, ds::batch_order::independent), std::invalid_argument);
 }
 
-TEST_CASE("ordered packets preserve observable native call order") {
+TEST_CASE("ordered batches preserve observable native call order") {
   ds::system sys;
   sys.init_basic_functions();
   sys.init_math();
   sys.register_function<&id>("id");
   sys.register_function<&mark>("mark");
-  const auto script = sys.parse<double, scope>("packet calls", "{ mark = id * 10, mark = id * 10 + 1 }");
+  const auto script = sys.parse<double, scope>("batch calls", "{ mark = id * 10, mark = id * 10 + 1 }");
   ds::context first, second;
   first.set_arg(0, scope{1});
   second.set_arg(0, scope{2});

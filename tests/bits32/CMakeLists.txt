@@ -12,3 +12,7 @@ target_include_directories(devils_script_bits32 PRIVATE
 set(DS_BATCH_SIZE "64" CACHE STRING "Maximum number of rows in an independent script batch")
 target_compile_definitions(devils_script_bits32 PRIVATE DEVILS_SCRIPT_32BIT=1 DEVILS_SCRIPT_BATCH_SIZE=${DS_BATCH_SIZE})
 target_link_libraries(devils_script_bits32 PRIVATE "${TAVL_LIBRARY}")
+# Same flags as the parent build, which compiled TAVL_LIBRARY; see the NTEST note there.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+  target_compile_definitions(devils_script_bits32 PRIVATE NTEST)
+endif()

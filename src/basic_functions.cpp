@@ -242,10 +242,10 @@ int64_t cmpeq2(int64_t arg, context* ctx, const script_container*) {
   } else if (v1.type() == utils::type_name<std::string_view>()) {
     ctx->stack.push(ctx->stack.safe_get<std::string_view>(id1) == ctx->stack.safe_get<std::string_view>(id2));
   } else if (v1.type() == utils::type_name<script_float_t>()) {
-    // Like `==`: within the epsilon, and never for NaN. Bytes differed for 0.1 + 0.2 vs 0.3.
+    // Like `==`: within the epsilon, and never for NaN.
     ctx->stack.push(std::abs(ctx->stack.safe_get<script_float_t>(id1) - ctx->stack.safe_get<script_float_t>(id2)) < float_equality_epsilon);
   } else {
-    ctx->stack.push(memcmp(v1._mem, v2._mem, MAXIMUM_STACK_VAL_SIZE) == 0);
+    ctx->stack.push(stack_values_equal(v1.type(), v1._mem, v2._mem));
   }
   return 1;
 }
@@ -354,10 +354,10 @@ int64_t cmpeq2_unsafe(int64_t arg, context* ctx, const script_container*) {
   } else if (v1.type() == utils::type_name<std::string_view>()) {
     ctx->stack.push(ctx->stack.get<std::string_view>(id1) == ctx->stack.get<std::string_view>(id2));
   } else if (v1.type() == utils::type_name<script_float_t>()) {
-    // Like `==`: within the epsilon, and never for NaN. Bytes differed for 0.1 + 0.2 vs 0.3.
+    // Like `==`: within the epsilon, and never for NaN.
     ctx->stack.push(std::abs(ctx->stack.get<script_float_t>(id1) - ctx->stack.get<script_float_t>(id2)) < float_equality_epsilon);
   } else {
-    ctx->stack.push(memcmp(v1._mem, v2._mem, MAXIMUM_STACK_VAL_SIZE) == 0);
+    ctx->stack.push(stack_values_equal(v1.type(), v1._mem, v2._mem));
   }
   return 1;
 }
@@ -490,35 +490,6 @@ int64_t pushchance(int64_t arg, context* ctx, const script_container* scr) {
   return 1;
 }
 
-detail::packet_result detail::packet_chance(const script_container& script, const size_t pc,
-                                           const std::span<context* const> rows, const packet_mask& mask) {
-  const auto site = std::bit_cast<uint64_t>(script.cmds[pc].arg);
-  std::array<size_t, packet_width> lanes;
-  std::array<uint64_t, packet_width> seeds, streams;
-  std::array<script_float_t, packet_width> results;
-  size_t count = 0;
-  for (size_t lane = 0; lane < rows.size(); ++lane) {
-    if (!mask.test(lane)) continue;
-    lanes[count] = lane;
-    seeds[count] = rows[lane]->prng_state;
-    streams[count] = rows[lane]->random_stream;
-    ++count;
-  }
-  for (size_t i = 0; i < count; ++i) {
-    results[i] = chance_value(seeds[i], site, script.prng_state, streams[i]);
-  }
-  for (size_t i = 0; i < count; ++i) {
-    auto* ctx = rows[lanes[i]];
-    try {
-      ctx->stack.push(results[i]);
-      ++ctx->current_index;
-    } catch (...) {
-      return {lanes[i], std::current_exception()};
-    }
-  }
-  return {};
-}
-
 int64_t pushargcontext(int64_t, context* ctx, const script_container* scr) {
   ctx->stack.push(internal::thisarg{ ctx, scr });
   return 1;
@@ -592,6 +563,22 @@ void push_any_to_list(std::vector<stack_element>& list, const any_stack& val) {
 
 int64_t list_op_data(int64_t, context*, const script_container*) { return 0; }
 
+int64_t invalid_to_bool(int64_t arg, context* ctx, const script_container*) {
+  if (ctx->stack.invalid(-1)) {
+    ctx->stack.erase();
+    ctx->stack.push(arg != 0);
+  }
+  return 0;
+}
+
+int64_t invalid_to_empty_string(int64_t, context* ctx, const script_container*) {
+  if (ctx->stack.invalid(-1)) {
+    ctx->stack.erase();
+    ctx->stack.push(std::string_view());
+  }
+  return 0;
+}
+
 // Push the packed command name before the effect handler.
 int64_t push_command_name(int64_t arg, context* ctx, const script_container* scr) {
   const auto [pos, size] = unpackstrid(arg);
@@ -625,97 +612,93 @@ int64_t list_pipeline(int64_t arg, context* ctx, const script_container* scr) {
   const size_t end = P + size_t(end_off);
   const size_t default_end = end;  // a default section, when present, is always the last one
 
-  auto& list = ctx->lists[list_index + ctx->list_base];  // physical slot; scr->lists is per-container metadata, not offset
+  // Callbacks can grow ctx->lists (`execute` frames, recursion), so the list is re-resolved by slot
+  // after each one. They cannot change this list itself - the parser rejects that.
+  const size_t slot = list_index + ctx->list_base;
+  const auto list = [ctx, slot]() -> std::vector<stack_element>& { return ctx->lists[slot]; };
   const auto type = scr->lists[list_index].type;
   const auto stored_input = input_type_ref == 0 ? std::string_view() : scr->types[size_t(input_type_ref - 1)];
   const auto input_type = stored_input.empty() ? type : stored_input;
+  // Copied: a reference would dangle along with the list.
+  const auto call = [&]<typename T>(const size_t i) -> T {
+    const stack_element el = list()[i];
+    return run_list_callback<T>(ctx, scr, value_start, value_end, input_type, el);
+  };
 
   switch (kind) {
     case container::list_pipeline_kind::add_to: {
       const auto val = run_default_callback(ctx, scr, default_start, default_end);
       if (!input_type.empty() && val.type() != input_type) throw std::runtime_error(std::format("List expects '{}', got '{}'", input_type, val.type()));
-      push_any_to_list(list, val);
+      push_any_to_list(list(), val);
       break;
     }
 
     case container::list_pipeline_kind::clear: {
-      list.clear();
+      list().clear();
       break;
     }
 
     case container::list_pipeline_kind::filter: {
-      size_t out = 0;
-      for (size_t i = 0; i < list.size(); ++i) {
-        if (run_list_callback<bool>(ctx, scr, value_start, value_end, input_type, list[i])) {
-          if (out != i) list[out] = list[i];
-          out += 1;
-        }
+      // Built aside and committed at the end, like map: a callback that throws leaves the list intact.
+      std::vector<stack_element> kept;
+      const size_t size = list().size();
+      kept.reserve(size);
+      for (size_t i = 0; i < size; ++i) {
+        if (call.template operator()<bool>(i)) kept.push_back(list()[i]);
       }
-      list.resize(out);
+      list().swap(kept);
       break;
     }
 
     case container::list_pipeline_kind::map: {
       std::vector<stack_element> tmp;
-      tmp.reserve(list.size());
+      const size_t size = list().size();
+      tmp.reserve(size);
       std::string_view mapped_type;
-      for (auto& item : list) {
-        const auto val = run_list_callback<any_stack>(ctx, scr, value_start, value_end, input_type, item);
+      for (size_t i = 0; i < size; ++i) {
+        const auto val = call.template operator()<any_stack>(i);
         if (mapped_type.empty()) mapped_type = val.type();
         if (mapped_type != val.type()) throw std::runtime_error(std::format("List map returned mixed types '{}' and '{}'", mapped_type, val.type()));
         push_any_to_list(tmp, val);
       }
-      list.swap(tmp);
+      list().swap(tmp);
       break;
     }
 
     case container::list_pipeline_kind::count: {
-      ctx->stack.push(script_float_t(list.size()));
+      ctx->stack.push(script_float_t(list().size()));
       break;
     }
 
     case container::list_pipeline_kind::empty: {
-      ctx->stack.push(list.empty());
+      ctx->stack.push(list().empty());
       break;
     }
 
-    case container::list_pipeline_kind::any: {
-      bool ret = false;
-      for (auto& item : list) {
-        if (run_list_callback<bool>(ctx, scr, value_start, value_end, input_type, item)) { ret = true; break; }
-      }
-      ctx->stack.push(ret);
-      break;
-    }
-
-    case container::list_pipeline_kind::all: {
-      bool ret = true;
-      for (auto& item : list) {
-        if (!run_list_callback<bool>(ctx, scr, value_start, value_end, input_type, item)) { ret = false; break; }
-      }
-      ctx->stack.push(ret);
-      break;
-    }
-
+    case container::list_pipeline_kind::any:
+    case container::list_pipeline_kind::all:
     case container::list_pipeline_kind::none: {
-      bool ret = true;
-      for (auto& item : list) {
-        if (run_list_callback<bool>(ctx, scr, value_start, value_end, input_type, item)) { ret = false; break; }
-      }
-      ctx->stack.push(ret);
+      // any: stop at the first match; all: at the first miss; none: at the first match.
+      const bool stop_on = kind != container::list_pipeline_kind::all;
+      bool stopped = false;
+      const size_t size = list().size();
+      for (size_t i = 0; i < size && !stopped; ++i) stopped = call.template operator()<bool>(i) == stop_on;
+      ctx->stack.push(kind == container::list_pipeline_kind::any ? stopped : !stopped);
       break;
     }
 
     case container::list_pipeline_kind::count_if: {
       script_float_t ret = 0;
-      for (auto& item : list) ret += script_float_t(run_list_callback<bool>(ctx, scr, value_start, value_end, input_type, item));
+      const size_t size = list().size();
+      for (size_t i = 0; i < size; ++i) ret += script_float_t(call.template operator()<bool>(i));
       ctx->stack.push(ret);
       break;
     }
 
     case container::list_pipeline_kind::sum: {
       script_float_t ret = 0;
-      for (auto& item : list) ret += run_list_callback<script_float_t>(ctx, scr, value_start, value_end, input_type, item);
+      const size_t size = list().size();
+      for (size_t i = 0; i < size; ++i) ret += call.template operator()<script_float_t>(i);
       ctx->stack.push(ret);
       break;
     }
@@ -727,8 +710,9 @@ int64_t list_pipeline(int64_t arg, context* ctx, const script_container* scr) {
       script_float_t ret = 0;
       script_float_t sum = 0;
       size_t count = 0;
-      for (auto& item : list) {
-        const script_float_t val = run_list_callback<script_float_t>(ctx, scr, value_start, value_end, input_type, item);
+      const size_t size = list().size();
+      for (size_t i = 0; i < size; ++i) {
+        const script_float_t val = call.template operator()<script_float_t>(i);
         if (!found) { ret = val; found = true; }
         else if (kind == container::list_pipeline_kind::min) ret = std::min(ret, val);
         else if (kind == container::list_pipeline_kind::max) ret = std::max(ret, val);
@@ -747,14 +731,15 @@ int64_t list_pipeline(int64_t arg, context* ctx, const script_container* scr) {
     case container::list_pipeline_kind::first:
     case container::list_pipeline_kind::last: {
       int64_t found = -1;
-      for (size_t i = 0; i < list.size(); ++i) {
-        if (run_list_callback<bool>(ctx, scr, value_start, value_end, input_type, list[i])) {
+      const size_t size = list().size();
+      for (size_t i = 0; i < size; ++i) {
+        if (call.template operator()<bool>(i)) {
           found = int64_t(i);
           if (kind == container::list_pipeline_kind::first) break;
         }
       }
       if (found >= 0) {
-        ctx->stack.push(input_type, list[size_t(found)]);
+        ctx->stack.push(input_type, list()[size_t(found)]);
       } else {
         const auto def = run_default_callback(ctx, scr, default_start, default_end);
         ctx->stack.push(def);

@@ -39,12 +39,10 @@ enum class batch_order {
 struct container;
 
 namespace detail {
-static_assert(DEVILS_SCRIPT_BATCH_SIZE > 0);
+static_assert(DEVILS_SCRIPT_BATCH_SIZE > 0 && DEVILS_SCRIPT_BATCH_SIZE <= 1024, "DEVILS_SCRIPT_BATCH_SIZE must be in [1, 1024]");
 inline constexpr size_t packet_width = DEVILS_SCRIPT_BATCH_SIZE;
 using packet_mask = std::bitset<packet_width>;
-struct packet_result;
 struct packet_block_plan;
-using packet_kernel = packet_result (*)(const script_container&, size_t, std::span<context* const>, const packet_mask&);
 }
 
 // Legacy tree view used by older description callers. Prefer `container::describe`.
@@ -131,10 +129,8 @@ struct script_container {
   // Independent batches require distinct root contexts and are bounded by max_independent_batch_size.
   // On error, earlier rows complete. Discard the failed row and later rows in independent mode.
   void process_batch(std::span<context* const> contexts, batch_order order = batch_order::ordered) const;
-  // Reports whether this instruction has a prepared column handler for a multi-lane group.
-  bool has_packet_kernel(size_t index) const noexcept;
   // Reports whether a straight-line column region can start at this instruction.
-  bool has_packet_block(size_t index) const noexcept;
+  bool has_batch_region(size_t index) const noexcept;
   void shrink_to_fit();
   std::string_view get_string(const size_t start, const size_t count) const;
   std::string_view get_string(const string_ref& str) const;
@@ -152,11 +148,11 @@ struct script_container {
 
 private:
   friend class system;
-  struct packet_instruction { size_t index; function_t scalar; detail::packet_kernel kernel; };
-  std::vector<packet_instruction> packet_instructions;
   std::shared_ptr<const detail::packet_block_plan> packet_blocks;
-  void prepare_packet_kernels();
-  detail::packet_kernel packet_kernel_at(size_t index) const noexcept;
+  // 1 where grouping lanes pays off: the start of a column region. Between such points an independent
+  // batch runs each lane on its own instead of rescheduling after every command.
+  std::vector<uint8_t> packet_sync;
+  void prepare_batch_regions();
 };
 
 struct container : public script_container {

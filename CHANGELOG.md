@@ -4,6 +4,121 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Several changes below alter what existing scripts do; they are collected under **Changed**. Rolls of
+`chance` and `random` differ from 1.4.x.
+
+### Added
+
+- `script_container::process_batch(contexts, order)`. `batch_order::ordered` runs the contexts one
+  after another. `batch_order::independent` runs up to `max_independent_batch_size` distinct contexts
+  side by side: straight-line regions of typed loads, constants, `chance` and non-throwing arithmetic
+  are evaluated as columns across the contexts that reach them together (a rooted script that does
+  not read its root included), everything else runs per context. On an error the earlier contexts complete and the first failing one (in input order) is
+  reported. Arithmetic over arguments runs about 2.2–4.1× faster than a `process()` loop over 64
+  contexts, branches 1.1–1.3×; a script made of native calls runs at the same speed.
+- `DS_BATCH_SIZE` CMake option (default 64, at most 1024; `DEVILS_SCRIPT_BATCH_SIZE`, propagated
+  PUBLIC): the width of an independent batch.
+- `context::random_stream`: a caller-chosen key mixed into every roll, so the same script and frame
+  roll differently per input (e.g. per entity id) independently of how inputs are grouped.
+- `script_container::has_batch_region(pc)`: whether a column region of the batch executor starts at a
+  command.
+- `examples/sdf_fields.cpp`: distance-field scripts from a terrain generator (capsule, yawed box,
+  tilted rubble stone) evaluated over a row of points with `process_batch`; run by ctest.
+- `devils_script_batch_bench`: a `process()` loop against `process_batch` (ordered, independent) over
+  64 inputs for arithmetic, `chance`, branches and native calls.
+- `devils_script::register_equality<T>()`: compare a type with its `operator==` in scripts (see
+  *Changed*). Types in registered signatures are recorded automatically; this covers a type that
+  reaches scripts only as a context argument.
+- README sections *Streaming parse*, *Conditions and scopes*, and notes on `execute` argument order,
+  sub-script signature, object equality and the lifetime of string values.
+
+### Changed
+
+- **`condition` is checked inside the scope a call opens.** In `liege = { condition = { age > 30 },
+  ... }` the condition now sees the liege; it used to be evaluated in the enclosing scope. The order is:
+  call, `?=` check, condition, body, leave the scope. A block checks its own condition, so conditions
+  on the root block of an effect script and in iterator callback bodies, which were ignored, now work.
+  A skipped value block counts as skipped for its parent: `ADD` adds nothing, `MUL` multiplies by one,
+  `AND`/`OR` continue with true/false, string and object blocks move to the next child.
+- **A child's condition in an effect block skips only that child.** It used to jump to the end of the
+  enclosing block and skip every effect after it.
+- **`switch` is a shorthand for `select`**: `switch = { value = X, { value = Y, ... } }` behaves like
+  `select = { { condition = { X == Y }, ... } }`. Case values and bodies run in the enclosing scope; the
+  switch value used to become the current scope, so functions of the current object could not be
+  called in a body and `this`/`prev` pointed at the switch value.
+- `prev` skips the service scopes of `ctx`, `ctx:list` and `ctx:arg`: inside `liege = { ctx = { ... } }`
+  it is the scope before liege. `prev` directly inside a top-level `ctx = { ... }` is now an error.
+- `?=` on a scope path guards every scope on it: `a.b:effect ?= x` does nothing when `a` or `b` is
+  invalid (the effect used to run on an invalid handle).
+- A string block whose children can all be skipped yields `""`; a string argument given a skipped `?=`
+  call gets `""` instead of an invalid element.
+- A value-producing `select` needs an unconditional last block whatever its type (only numbers and
+  booleans were checked), and an empty `select` or `random` used as a value is a compile error.
+- `trace` and `assert` may stand in any block, like `ctx_save`; in a value block they used to fail with
+  an unrelated type error.
+- `is_in` and `remove_from` compare like `==`: floating-point values within the epsilon (NaN never
+  matches), strings by content. They compared raw bytes.
+- The streaming parse ends with exactly the script a whole-text parse makes of the accepted rows: at
+  end of input the accepted text is compiled once more as a whole. Rows are still checked and rejected
+  one by one. Before, a streamed value script returned the value of its last row (`1\n2` gave 2, not 3).
+- `chance`/`random` mix four keys (context state, call site, script state, `random_stream`) instead of
+  three; seeded rolls differ from 1.4.x.
+- Calling `process()` from a native function on the context that is running a script throws
+  `std::logic_error`; nested runs go through `execute`.
+- `execute` checks at run time that the callee still has the signature the caller was compiled
+  against (names and types of its arguments and lists, return type) and fails with "changed since this
+  script was compiled" otherwise. A recursive script written as stub + re-parse needs a stub with the
+  same arguments and lists of the same types.
+- Object values are compared with their type's `operator==` when it has one (`==`, `!=`, `EQ`, `NEQ`,
+  `switch`, `is_in`, `remove_from`); other types are still compared by their bytes. Two handles that
+  differ only in a field `operator==` ignores, or in padding, used to be unequal.
+- A callback that returns a value (`value`, `filter`) cannot have its own `condition`: a compile error
+  that points to a nested conditional block or to `filter`. It used to fail with "Could not find
+  function 'condition'".
+- An iterator rejects a misspelt, unnamed or repeated callback (`filtr = ...`, `{ iv }`); it used to
+  drop it silently.
+- `value_or` and `EQ`/`NEQ` reject extra arguments. `execute` names a repeated or unknown argument.
+- `describe()` performs no effects (void functions, `on_effect` hooks, void iterators, `trace`) even
+  inside the callbacks of a value-returning iterator, and runs on a clean frame with enough list slots
+  and stack for the script, whatever state the context was left in.
+
+### Fixed
+
+- Heap use-after-free while compiling long scripts with scope paths: token text lived in one growing
+  string under live views. Tokens are now stored individually with stable addresses.
+- Heap use-after-free in list pipelines (`filter`, `map`, `sum`, ...) when a callback grew
+  `ctx->lists` (an `execute` with lists on a copied context, recursion through `execute`).
+- Reaching `max_execute_depth` corrupted the caller's lists and leaked a list slot.
+- `?=` in an effect context left a stack slot behind (a "Stack overflow" or a call on a garbage handle).
+- `on_effect` of a value-returning function saw `element_view` arguments already overwritten by the
+  result.
+- `filter` left the list half-filtered when its callback threw.
+- A native iterator that caught a callback's exception left the VM stack corrupted.
+- A rejected streamed row left its stack peak and PRNG draws behind for the rows after it.
+- `node_view::traverse` on an empty container read out of bounds.
+- A conditional term of `ADD`/`MUL` inside an iterator callback (`value = { { condition = X, iv },
+  1.0 }`) was rejected as "'condition' ... is never evaluated": the fold recognised itself by the name
+  of the enclosing block, which inside a callback is the callback's.
+- Builds with GCC and `-fsanitize`: GCC does not fold `on_effect` pointer checks there, and rejected
+  reflect's self-test `static_assert`s (now skipped with reflect's `NTEST` in that configuration). The
+  32-bit test sub-build receives the parent's `CMAKE_CXX_FLAGS`, so it links against a sanitized tavl.
+- Errors from expression normalization (`=` inside an expression, malformed scope paths, `()` groups)
+  carry `@ line:column`.
+
+### Removed
+
+- Unused iterator templates `useriter_effect`, `useriter_condition`, `useriter_numeric` (and their
+  `_unsafe` variants) and `compute_count_and_mul` from `template_functions.h`.
+
+## [1.4.1] - 2026-11-17
+
+### Fixed
+
+- The operands of a binary operator are normalized left to right. Both were appended to the same output
+  in one unsequenced expression, so their order depended on the compiler.
+
 ## [1.4.0] - 2026-10-20
 
 ### Added

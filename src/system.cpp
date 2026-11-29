@@ -286,7 +286,7 @@ const script_container* system::resolve_script(const std::string_view& name) con
 }
 uint64_t system::parse_context::gen_value() { prng_s = p_t::next(prng_s); return p_t::value(prng_s); }
 void system::parse_context::seed_script(const system& sys, container& c) {
-  prng_s = p_t::init(sys.next_script_state());
+  prng_s = p_t::init(fixed_script_state ? *fixed_script_state : sys.next_script_state());
   c.prng_state = gen_value();
 }
 
@@ -1307,11 +1307,71 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
   return block.size();
 }
 
+system::condition_claim::condition_claim(std::vector<const void*>& list, const command_block& cond) : list(&list), active(!cond.empty()) {
+  if (active) list.push_back(cond.data.data());
+}
+
+system::condition_claim::~condition_claim() noexcept {
+  if (active) list->pop_back();
+}
+
+bool system::child_folds_own_condition(const command_block& child) const {
+  const auto name = child.name();
+  if (name == "__empty_lvalue") return true;
+  if (child.args_count() == 0) return false;
+  if (name == "this" || name == "prev" || name == "outer") return true;
+  const auto itr = mfuncs.find(std::string(name));
+  if (itr == mfuncs.end() || itr->second.empty()) return false;
+  // Every overload has to open a real object scope; `ctx`, `ctx:list` and `ctx:arg` are service
+  // scopes whose condition stays with the object that holds them.
+  return std::all_of(itr->second.begin(), itr->second.end(), [](const command_data& d) {
+    const auto t = d.return_type;
+    return type_is_object(t) && !type_is_any_type(t) && t != utils::type_name<internal::thisctx>() &&
+           t != utils::type_name<internal::thisctxlist>() && t != utils::type_name<internal::thisarg>();
+  });
+}
+
 size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& block, const basicf id) const {
   if (block.args_count() == 0 && block.size() == 1) {
     // A bare combinator is empty. Redispatch would recurse.
     if (id != basicf::invalid && block.name() == to_string(id)) raise_error(std::format("'{}' produces no value", block.name()));
     return dispatch_node(ctx, scr, block);
+  }
+
+  // The block's own `condition`, checked here - after a scope call has entered its scope, so in
+  // `liege = { condition = ..., ... }` the condition sees liege - unless a parent or a clause already
+  // evaluated it. Only the enclosing block can make sense of a skipped value, so a value block may be
+  // skipped only where its parent delegated the condition (it then reads the invalid element pushed
+  // here as "skipped").
+  if (const auto cond = block.find("condition"); !cond.empty()) {
+    const auto claimed = [&](const std::vector<const void*>& list) {
+      return std::find(list.begin(), list.end(), cond.data.data()) != list.end();
+    };
+    if (!claimed(ctx->consumed_conditions)) {
+      const bool delegated = claimed(ctx->delegated_conditions);
+      const condition_claim consumed(ctx->consumed_conditions, cond);
+      emitter e{this, ctx, scr};
+      auto skip = e.make_label();
+      auto end = e.make_label();
+      const size_t before = ctx->stack_types.size();
+      dispatch_node(ctx, scr, cond, "AND");
+      if (!ctx->is<bool>()) raise_error(std::format("Condition '{}' must return bool, got '{}'", cond.name(), ctx->top()));
+      e.jump_to(basicf::condjump, skip);
+      const size_t size = fold_block(ctx, scr, block, id);
+      const bool has_value = ctx->stack_types.size() > before && !ctx->is_ignore();
+      if (has_value) {
+        if (!delegated)
+          raise_error(std::format("'condition' in '{}' would leave no value when false; a value can be skipped only inside ADD, MUL, AND, OR or a string or object block",
+                                  block.name()));
+        e.jump_to(basicf::jump, end);
+        e.bind(skip);
+        push_basic_function(ctx, scr, basicf::pushinvalid, 0);   // the same slot as the value; no model change
+        e.bind(end);
+      } else {
+        e.bind(skip);
+      }
+      return size;
+    }
   }
 
   if (id == basicf::NAND) { 
@@ -1353,7 +1413,9 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
 
       auto skip_child = e.make_label();
       const auto cond_block = child.find("condition");
-      const bool has_condition = !cond_block.empty();
+      const bool delegated = !cond_block.empty() && child_folds_own_condition(child);
+      const bool has_condition = !cond_block.empty() && !delegated;
+      const condition_claim claim(delegated ? ctx->delegated_conditions : ctx->consumed_conditions, cond_block);
       if (has_condition) {
         dispatch_node(ctx, scr, cond_block, "AND");
         if (!ctx->is<bool>()) raise_error(std::format("Object block condition '{}' must return bool, got '{}'", cond_block.name(), ctx->top()));
@@ -1372,14 +1434,15 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
       ctx->pop();
       has_value = true;
 
-      if (child.nullable()) {
+      const bool may_be_invalid = child.nullable() || delegated;
+      if (may_be_invalid) {
         scr->cmds.push_back(container::command(&jumpinvalid, INT64_C(0)));
         e.mark(skip_child, scr->cmds.size() - 1);
       }
 
       e.jump_to(basicf::jump, end);
-      if (has_condition || child.nullable()) e.bind(skip_child);
-      can_fall_through = has_condition || child.nullable();
+      if (has_condition || may_be_invalid) e.bind(skip_child);
+      can_fall_through = has_condition || may_be_invalid;
     }
 
     // Use the skipped-clause default when no child yields a value.
@@ -1403,6 +1466,7 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
     emitter e{this, ctx, scr};
     auto end = e.make_label();
     bool has_value = false;
+    bool can_fall_through = false;
 
     size_t offset = 1;
     while (offset < block.size()) {
@@ -1412,7 +1476,9 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
 
       auto skip_child = e.make_label();
       const auto cond_block = child.find("condition");
-      const bool has_condition = !cond_block.empty();
+      const bool delegated = !cond_block.empty() && child_folds_own_condition(child);
+      const bool has_condition = !cond_block.empty() && !delegated;
+      const condition_claim claim(delegated ? ctx->delegated_conditions : ctx->consumed_conditions, cond_block);
       if (has_condition) {
         dispatch_node(ctx, scr, cond_block, "AND");
         if (!ctx->is<bool>()) raise_error(std::format("String block condition '{}' must return bool, got '{}'", cond_block.name(), ctx->top()));
@@ -1427,14 +1493,19 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
       ctx->pop();
       has_value = true;
 
-      if (child.nullable()) {
+      const bool may_be_invalid = child.nullable() || delegated;
+      if (may_be_invalid) {
         scr->cmds.push_back(container::command(&jumpinvalid, INT64_C(0)));
         e.mark(skip_child, scr->cmds.size() - 1);
       }
 
       e.jump_to(basicf::jump, end);
-      if (has_condition || child.nullable()) e.bind(skip_child);
+      if (has_condition || may_be_invalid) e.bind(skip_child);
+      can_fall_through = has_condition || may_be_invalid;
     }
+
+    // Like the object block: when every child can be skipped, the fall-through path still needs a string.
+    if (has_value && can_fall_through) { push_basic_function(ctx, scr, basicf::pushstring, 0); ctx->pop(); }
 
     e.bind(end);
     if (has_value) ctx->push<std::string_view>();
@@ -1496,19 +1567,34 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
     offset += child.size();
     auto skip_child = e.make_label();
     bool skip_child_used = false;
+    const auto child_cond = child.find("condition");
+    const bool delegated = !child_cond.empty() && child_folds_own_condition(child);
+    const condition_claim claim(delegated ? ctx->delegated_conditions : ctx->consumed_conditions, child_cond);
 
-    if (curid == basicf::effect_block || curid == basicf::string_subblock || curid == basicf::object_subblock) {
-      if (const auto cond_block = child.find("condition"); !cond_block.empty()) {
+    if (!delegated && (curid == basicf::effect_block || curid == basicf::string_subblock || curid == basicf::object_subblock)) {
+      if (const auto cond_block = child_cond; !cond_block.empty()) {
         dispatch_node(ctx, scr, cond_block, "AND");
         if (current_stack_size >= ctx->stack_types.size()) raise_error(std::format("Block '{}' does not push any value", cond_block.name()));
-        e.jump_to(basicf::condjump, end);
+        // A child's condition guards that child only; the siblings after it still run.
+        if (curid == basicf::effect_block) {
+          e.jump_to(basicf::condjump, skip_child);
+          skip_child_used = true;
+        } else {
+          e.jump_to(basicf::condjump, end);
+        }
       }
     }
 
-    if (text::is_in_ignore_list(child.name())) continue;
+    if (text::is_in_ignore_list(child.name())) {
+      if (skip_child_used) e.bind(skip_child);
+      continue;
+    }
 
-    if (conditional_arithmetic) {
-      if (const auto cond_block = child.find("condition"); !cond_block.empty()) {
+    if ((boolean_and_block || boolean_or_block) && !child_cond.empty() && !delegated)
+      raise_error(std::format("'condition' on '{}' has no effect inside '{}'; put it in a block", child.name(), to_string(curid)));
+
+    if (conditional_arithmetic && !delegated) {
+      if (const auto cond_block = child_cond; !cond_block.empty()) {
         dispatch_node(ctx, scr, cond_block, "AND");
         if (!ctx->is<bool>()) raise_error(std::format("Arithmetic block condition '{}' must return bool, got '{}'", cond_block.name(), ctx->top()));
         e.jump_to(basicf::condjump, skip_child);
@@ -1521,6 +1607,7 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
     if (curid == basicf::effect_block) {
       // Remove only this child's placeholders from the stack model.
       ctx->drop_ignore_above(before_child);
+      if (skip_child_used) e.bind(skip_child);
       continue;
     }
     if (before_child >= ctx->stack_types.size()) raise_error(std::format("Block '{}' does not push any value", child.name()));
@@ -1529,7 +1616,18 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
       if (skip_child_used) e.bind(skip_child);
       continue;
     }
-    if (child.nullable() && (curid == basicf::string_block || curid == basicf::string_subblock || curid == basicf::object_subblock)) {
+    // A child that checked its own condition leaves an invalid element when it was false.
+    if (delegated) {
+      if (boolean_and_block || boolean_or_block) {
+        // The fold's identity in its place: AND goes on with true, OR with false.
+        scr->cmds.push_back(container::command(&invalid_to_bool, int64_t(boolean_and_block)));
+      } else if (curid == basicf::ADD || curid == basicf::MUL) {
+        scr->cmds.push_back(container::command(&jumpinvalid, INT64_C(0)));
+        e.mark(skip_child, scr->cmds.size() - 1);
+        skip_child_used = true;
+      }
+    }
+    if ((child.nullable() || delegated) && (curid == basicf::string_block || curid == basicf::string_subblock || curid == basicf::object_subblock)) {
       auto skip_invalid = e.make_label();
       scr->cmds.push_back(container::command(&jumpinvalid, INT64_C(0)));
       e.mark(skip_invalid, scr->cmds.size() - 1);
@@ -1628,9 +1726,32 @@ void system::finalize_resource_usage(parse_context& ctx, container& c) const {
 }
 
 namespace {
+// The bytes [from, to) of the stream, from what the parser still holds; released bytes read as spaces.
+std::string stream_bytes(const tavl::parser& p, const size_t from, const size_t to) {
+  std::string out;
+  out.reserve(to > from ? to - from : 0);
+  const size_t released = p.released_offset();
+  const auto live = p.live_source();
+  for (size_t i = from; i < to; ++i) out += i >= released && i - released < live.size() ? live[i - released] : ' ';
+  return out;
+}
+
+// A rejected row stays in the accepted text as whitespace, so later positions do not move.
+std::string blank_row(std::string text) {
+  for (auto& ch : text) if (ch != '\n' && ch != '\r') ch = ' ';
+  return text;
+}
+}
+
+namespace {
 // Rollback truncates append-only vectors and restores tables that can be retyped.
 struct row_checkpoint {
   size_t cmds, locs, block_descs, string_pool, data_slots, cmd_index_fields, dead_context_pushes;
+  // Resource peaks: a rejected row must not leave its stack depth behind for the rows after it.
+  size_t max_stack_depth, max_child_saved, max_child_lists, max_child_args;
+  size_t c_max_stack, c_max_saved, c_max_lists, c_max_args;
+  // The parse PRNG: a rejected row must not shift the states of the chance sites after it.
+  prng::xoshiro256starstar::state prng_s;
   std::vector<script_container::argument_data> args, saved, lists;
   std::vector<std::string_view> types, stack_types;
   std::vector<int64_t> scope_stack;
@@ -1638,6 +1759,8 @@ struct row_checkpoint {
   row_checkpoint(const container& c, const system::parse_context& ctx) :
     cmds(c.cmds.size()), locs(c.locs.size()), block_descs(c.block_descs.size()), string_pool(c.string_pool.size()),
     data_slots(ctx.data_slots.size()), cmd_index_fields(ctx.cmd_index_fields.size()), dead_context_pushes(ctx.dead_context_pushes.size()),
+    max_stack_depth(ctx.max_stack_depth), max_child_saved(ctx.max_child_saved), max_child_lists(ctx.max_child_lists), max_child_args(ctx.max_child_args),
+    c_max_stack(c.max_stack), c_max_saved(c.max_saved), c_max_lists(c.max_lists), c_max_args(c.max_args), prng_s(ctx.prng_s),
     args(c.args), saved(c.saved), lists(c.lists), types(c.types), stack_types(ctx.stack_types), scope_stack(ctx.scope_stack) {}
 
   void restore(container& c, system::parse_context& ctx) const {
@@ -1651,18 +1774,16 @@ struct row_checkpoint {
     ctx.dead_context_pushes.resize(dead_context_pushes);
     ctx.stack_types = stack_types;
     ctx.scope_stack = scope_stack;
+    ctx.max_stack_depth = max_stack_depth; ctx.max_child_saved = max_child_saved;
+    ctx.max_child_lists = max_child_lists; ctx.max_child_args = max_child_args;
+    c.max_stack = c_max_stack; c.max_saved = c_max_saved; c.max_lists = c_max_lists; c.max_args = c_max_args;
+    ctx.prng_s = prng_s;
   }
 };
 }
 
-std::tuple<tavl::event, tavl::error> system::parse(std::string_view name, tavl::parser& p, parse_context& ctx, container& c) const {
-  if (!ctx.initialized) raise_error("parse_context is not initialized");
-  if (c.name.count == 0 && c.name.start == 0) {
-    c.name = store_string(&c, name);
-    ctx.seed_script(*this, c);
-  }
-
-  auto [ev, err] = make_script_ast(p, ctx.script_ast_ctx, ctx.script_ast_nodes);
+// One row compiled onto the container built so far (see system::parse below).
+std::tuple<tavl::event, tavl::error> system::parse_streamed_row(tavl::parser& p, parse_context& ctx, container& c, const tavl::event ev, const tavl::error err) const {
   if (!err.no_error()) {
     // A syntax error rejects the row like a semantic one below: report it, then return it.
     try { error(ctx.script_ast_ctx.error_message); } catch (...) {}
@@ -1690,7 +1811,6 @@ std::tuple<tavl::event, tavl::error> system::parse(std::string_view name, tavl::
   raw_src.append(p.live_source());
 
   try {
-    ctx.rpn_ctx.token_storage.reserve(raw_src.size() + 4096);
     ctx.rpn_ctx.normalize(ctx.script_ast_nodes, std::string_view(raw_src));
     auto output = ctx.rpn_ctx.output;
     ctx.script_ast_nodes.clear();
@@ -1698,7 +1818,7 @@ std::tuple<tavl::event, tavl::error> system::parse(std::string_view name, tavl::
     const std::string_view root_block = !ctx.root_block_name.empty() ? ctx.root_block_name : std::string_view("__effect_block");
     output.emplace(output.begin(), rpn_conversion_ctx::block{ ctx.rpn_ctx.store_token(root_block), output.size() + 1 });
 
-    reserve_from_hint(&c, output.size(), ctx.rpn_ctx.token_storage.size());
+    reserve_from_hint(&c, output.size(), ctx.rpn_ctx.token_storage.bytes);
 
     command_block script_cmds{std::span<rpn_conversion_ctx::block>(output), &ctx.rpn_ctx.token_storage};
     {
@@ -1730,7 +1850,7 @@ std::tuple<tavl::event, tavl::error> system::parse(std::string_view name, tavl::
 
     finalize_resource_usage(ctx, c);
     optimize_commands(ctx, c);
-    c.prepare_packet_kernels();
+    c.prepare_batch_regions();
   } catch (const std::exception& ex) {
     checkpoint.restore(c, ctx);
     ctx.rpn_ctx.clear();
@@ -1741,11 +1861,66 @@ std::tuple<tavl::event, tavl::error> system::parse(std::string_view name, tavl::
     return {ev, tavl::error{tavl::error_type::err_misplaced_operator, ev.token.span}};
   }
 
-  for (const auto& msg : ctx.warnings) raise_warning(msg);
+  for (auto& msg : ctx.warnings) {
+    raise_warning(msg);
+    ctx.stream_warnings.push_back(std::move(msg));
+  }
   ctx.warnings.clear();
   c.build_description_index();
   if (ev.type == tavl::event_type::eof) close_root();
   return {ev, err};
+}
+
+
+std::tuple<tavl::event, tavl::error> system::parse(std::string_view name, tavl::parser& p, parse_context& ctx, container& c) const {
+  if (!ctx.initialized || ctx.whole_compile == nullptr) raise_error("parse_context is not initialized: call parse_context::init<RETURN_T, ROOT_T>() first");
+  if (c.name.count == 0 && c.name.start == 0) {
+    c.name = store_string(&c, name);
+    // The row-by-row build and the final whole-text compile draw the same script state.
+    if (!ctx.fixed_script_state) ctx.fixed_script_state = next_script_state();
+    ctx.seed_script(*this, c);
+  }
+
+  auto [ev, err] = make_script_ast(p, ctx.script_ast_ctx, ctx.script_ast_nodes);
+  if (ev.type == tavl::event_type::not_enought_data && err.no_error()) return {ev, err};
+
+  // This row's bytes run from the end of the previous row through its own terminator.
+  size_t row_end = ctx.stream_consumed;
+  for (const auto& n : ctx.script_ast_nodes)
+    if (n.token.span.offset != SIZE_MAX) row_end = std::max(row_end, n.token.span.offset + n.token.span.size);
+  if (ev.token.span.offset != SIZE_MAX) row_end = std::max(row_end, ev.token.span.offset + ev.token.span.size);
+  const std::string row_text = stream_bytes(p, ctx.stream_consumed, row_end);
+  const bool has_row = !ctx.script_ast_nodes.empty();
+  ctx.stream_consumed = row_end;
+
+  // Rows are compiled one by one as they arrive: that reports and rolls back each bad row, and keeps
+  // the container runnable while the stream goes on.
+  auto result = parse_streamed_row(p, ctx, c, ev, err);
+  const bool rejected = !std::get<1>(result).no_error();
+  ctx.stream_source += rejected ? blank_row(row_text) : row_text;
+  if (has_row && !rejected) ctx.stream_rows += 1;
+  // At the end the accepted text is compiled once more, as a whole: the result is exactly what
+  // parse(name, text) makes of it. Row by row is only close - the root fold's overload is chosen
+  // per row, a top-level `condition` row cannot guard the rows before it.
+  if (ev.type == tavl::event_type::eof && ctx.stream_rows != 0) {
+    std::string text = ctx.stream_source;
+    // A ',' ending the last row would leave an empty row at the end.
+    const auto last = text.find_last_not_of(" \t\r\n");
+    if (last != std::string::npos && text[last] == ',') text[last] = ' ';
+    try {
+      container whole;
+      std::vector<std::string> warnings;
+      ctx.whole_compile(*this, name, text, ctx, whole, warnings);
+      c = std::move(whole);
+      // The rows already reported their warnings.
+      for (const auto& msg : warnings)
+        if (std::find(ctx.stream_warnings.begin(), ctx.stream_warnings.end(), msg) == ctx.stream_warnings.end()) raise_warning(msg);
+    } catch (const std::exception& ex) {
+      try { error(ex.what()); } catch (...) {}
+      return {ev, tavl::error{tavl::error_type::err_misplaced_operator, ev.token.span}};
+    }
+  }
+  return result;
 }
 
 system::command_data::ftype system::get_token_type(const std::string_view& name) const {

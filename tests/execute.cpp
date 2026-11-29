@@ -47,7 +47,7 @@ struct registry {
 
 }
 
-TEST_CASE("packet execution preserves rolls, branches, list callbacks and nested scripts") {
+TEST_CASE("batch execution preserves rolls, branches, list callbacks and nested scripts") {
   for (const bool optimized : {false, true}) {
     CAPTURE(optimized);
     ds::system sys;
@@ -66,19 +66,6 @@ TEST_CASE("packet execution preserves rolls, branches, list callbacks and nested
       { weight = 1.0, execute = { roll_list } }
       { weight = 2.0, { 10.0, execute = { roll_list } } }
     })ds");
-    size_t chance_kernels = 0;
-    size_t weight_kernels = 0;
-    for (size_t i = 0; i < script.cmds.size(); ++i) {
-      switch (ds::find_basicf_by_fp(script.cmds[i].fp)) {
-        case ds::basicf::chance: chance_kernels += script.has_packet_kernel(i); break;
-        case ds::basicf::sumsetstack:
-        case ds::basicf::mulsetstack:
-        case ds::basicf::cmplesseqd2: weight_kernels += script.has_packet_kernel(i); break;
-        default: break;
-      }
-    }
-    CHECK(chance_kernels == 1);
-    CHECK(weight_kernels == 4);
     constexpr auto count = ds::script_container::max_independent_batch_size;
     std::vector<ds::context> contexts(count);
     std::vector<ds::context*> rows(count);

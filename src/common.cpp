@@ -1,6 +1,10 @@
 #include "devils_script/common.h"
 
+#include <atomic>
 #include <charconv>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 // Shared literal parsing and low-level VM defaults.
 //
@@ -21,6 +25,31 @@ unsigned integer_literal_base(const std::string_view text) noexcept {
     default: return 10;
   }
 }
+}
+
+namespace {
+// Copy-on-write: readers load the current table without locking. Superseded tables are kept (types are
+// few and registered once) so a reader never sees one freed.
+using equality_table = std::vector<std::pair<std::string_view, equality_fn_t>>;
+std::atomic<const equality_table*> equality_current{ nullptr };
+std::mutex equality_mutex;
+std::vector<std::unique_ptr<const equality_table>> equality_tables;
+}
+
+void detail::record_equality(const std::string_view type, const equality_fn_t fn) {
+  const std::lock_guard lock(equality_mutex);
+  const auto* cur = equality_current.load(std::memory_order_acquire);
+  if (cur) for (const auto& [name, f] : *cur) if (name == type) return;
+  auto next = std::make_unique<equality_table>(cur ? *cur : equality_table{});
+  next->emplace_back(type, fn);
+  equality_current.store(next.get(), std::memory_order_release);
+  equality_tables.push_back(std::move(next));
+}
+
+bool stack_values_equal(const std::string_view type, const char* a, const char* b) {
+  if (const auto* cur = equality_current.load(std::memory_order_acquire))
+    for (const auto& [name, f] : *cur) if (name.data() == type.data() || name == type) return f(a, b);
+  return memcmp(a, b, MAXIMUM_STACK_VAL_SIZE) == 0;
 }
 
 int32_t nullable_guard_mode(const std::string_view expected_type) noexcept {

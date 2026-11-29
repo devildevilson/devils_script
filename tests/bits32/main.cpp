@@ -145,14 +145,8 @@ int main() {
   expect<float>(sys, "bag = { each_value = { value = this * 2 } }", 18.0f);
   expect<float>(sys, "bag = { each_value = { value = this + 0.5 } }", 10.5f);
 
-  const auto narrow_int = sys.parse<int32_t, void>("packet int", "counted + 2147483647");
-  const auto narrow_float = sys.parse<float, void>("packet float", "chance + half");
-  const auto kernel_count = [](const ds::script_container& script) {
-    size_t count = 0;
-    for (size_t i = 0; i < script.cmds.size(); ++i) count += script.has_packet_kernel(i);
-    return count;
-  };
-  check(kernel_count(narrow_int) == 1 && kernel_count(narrow_float) == 2, "integer, float and chance select packet kernels");
+  const auto narrow_int = sys.parse<int32_t, void>("batch int", "counted + 2147483647");
+  const auto narrow_float = sys.parse<float, void>("batch float", "chance + half");
   ds::context first, second;
   first.random_stream = 19;
   second.random_stream = 30;
@@ -165,20 +159,20 @@ int main() {
     }
   };
   process_rows(narrow_int);
-  check(first.get_return<int32_t>() == min32 + 2 && second.get_return<int32_t>() == min32 + 2, "packet integer wraps at 32 bits");
+  check(first.get_return<int32_t>() == min32 + 2 && second.get_return<int32_t>() == min32 + 2, "batch integer wraps at 32 bits");
   process_rows(narrow_float);
   for (auto* row : rows) {
     const auto actual = row->get_return<float>();
     narrow_float.process(row);
-    check(row->get_return<float>() == actual, "packet float and chance agree with the scalar VM");
+    check(row->get_return<float>() == actual, "batch float and chance agree with the scalar VM");
   }
 
-  const auto narrow_block = sys.parse<int32_t, void>("packet block int", "ctx:arg:k * 2 + 1");
-  check(narrow_block.has_packet_block(0), "narrow integer uses a packet block");
+  const auto narrow_block = sys.parse<int32_t, void>("batch region int", "ctx:arg:k * 2 + 1");
+  check(narrow_block.has_batch_region(0), "narrow integer uses a batch region");
   first.set_arg(narrow_block.find_arg("k"), std::numeric_limits<int32_t>::max());
   second.set_arg(narrow_block.find_arg("k"), 3);
   process_rows(narrow_block);
-  check(first.get_return<int32_t>() == -1 && second.get_return<int32_t>() == 7, "packet block retains 32-bit intermediates");
+  check(first.get_return<int32_t>() == -1 && second.get_return<int32_t>() == 7, "batch region retains 32-bit intermediates");
 
   if (failures != 0) {
     std::printf("%d check(s) failed\n", failures);

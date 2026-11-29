@@ -29,6 +29,7 @@ std::string_view context::saved_type(const int64_t index) const { return saved_s
 std::string_view context::return_type() const { return _return_value.type(); }
 void context::clear() {
   current_script = nullptr;
+  entering_script = nullptr;
   _return_value = any_stack{}; current_index = 0; frame_base = 0; arg_base = 0; saved_base = 0; list_base = 0; execute_depth = 0; callback_calls = 0; stack.resize(0);
   // Clear saved-slot type tags so reads before writes fail.
   std::fill(saved_stack._types.begin(), saved_stack._types.end(), std::string_view());

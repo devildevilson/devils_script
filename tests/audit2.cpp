@@ -1,4 +1,4 @@
-// Regressions for the 2026-10-19 audit (AUDIT.md, top section). Item numbers refer to it.
+// Regressions found by the 2026-10-19 audit; test names carry its item numbers.
 #include <doctest/doctest.h>
 #include "devils_script/system.h"
 

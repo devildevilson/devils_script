@@ -17,9 +17,8 @@
 // with shifted frame bases, so the same entry check validates their available storage. A command
 // can change the program counter, and the dispatcher increments it after the handler returns.
 //
-// Independent batches group contexts by program counter. Prepared column regions retain
-// intermediate values until the exit, and individual kernels or ordinary instructions handle
-// the other commands. Each group's mask describes the contexts that reached it. Error reporting
+// Independent batches group contexts at the start of a prepared column region, which keeps its
+// intermediate values in columns until the exit; between regions each context runs on its own. Each group's mask describes the contexts that reached it. Error reporting
 // still follows the input order, including when a later row reaches its failure first.
 //
 // Description walks a copy of the context and samples values at the command indices recorded
@@ -49,6 +48,13 @@ container::container() noexcept = default;
 
 namespace {
 void prepare_execution(const script_container& script, context* ctx) {
+  // A running context belongs to its script; nested runs go through `execute`, which sets up a frame
+  // and announces the entry.
+  const bool nested_entry = ctx->entering_script == &script;
+  ctx->entering_script = nullptr;
+  if (ctx->current_script != nullptr && !nested_entry)
+    throw std::logic_error(std::format("context is already running script '{}'; run '{}' on another context or call it through 'execute'",
+                                       ctx->current_script->get_name(), script.get_name()));
   // Check capacity against the current frame bases before running commands.
   if (ctx->frame_base + script.max_stack > ctx->stack._data.size())
     script.error_at(ctx, std::format("context operand stack too small: needs {} slots at frame base {}, but the context provides only {}", script.max_stack, ctx->frame_base, ctx->stack._data.size()));
@@ -80,33 +86,17 @@ void script_container::process(context* ctx) const {
   }
 }
 
-void script_container::prepare_packet_kernels() {
-  std::vector<packet_instruction> prepared;
+void script_container::prepare_batch_regions() {
   std::vector<const detail::column_fold*> folds(cmds.size());
-  for (size_t i = 0; i < cmds.size(); ++i) {
-    const auto scalar = cmds[i].fp;
-    const auto binding = detail::find_packet_binding(scalar);
-    if (binding.kernel) prepared.push_back({i, scalar, binding.kernel});
-    folds[i] = binding.fold;
-  }
+  for (size_t i = 0; i < cmds.size(); ++i) folds[i] = detail::find_column_fold(cmds[i].fp);
   auto blocks = detail::prepare_packet_blocks(*this, folds);
-  packet_instructions = std::move(prepared);
+  std::vector<uint8_t> sync(cmds.size(), 0);
+  if (blocks) for (const auto& block : blocks->blocks) sync[block.begin] = 1;
   packet_blocks = std::move(blocks);
+  packet_sync = std::move(sync);
 }
 
-detail::packet_kernel script_container::packet_kernel_at(const size_t index) const noexcept {
-  if (index >= cmds.size()) return nullptr;
-  const auto it = std::lower_bound(packet_instructions.begin(), packet_instructions.end(), index,
-    [](const packet_instruction& entry, const size_t pc) { return entry.index < pc; });
-  if (it == packet_instructions.end() || it->index != index || it->scalar != cmds[index].fp) return nullptr;
-  return it->kernel;
-}
-
-bool script_container::has_packet_kernel(const size_t index) const noexcept {
-  return packet_kernel_at(index) != nullptr;
-}
-
-bool script_container::has_packet_block(const size_t index) const noexcept {
+bool script_container::has_batch_region(const size_t index) const noexcept {
   return detail::find_packet_block(packet_blocks.get(), *this, index) != nullptr;
 }
 
@@ -123,14 +113,24 @@ void script_container::process_batch(std::span<context* const> contexts, const b
     return;
   }
   if (contexts.size() > max_independent_batch_size) {
-    throw std::invalid_argument(std::format("independent packet has {} contexts, limit is {}", contexts.size(), max_independent_batch_size));
+    throw std::invalid_argument(std::format("independent batch has {} contexts, limit is {}", contexts.size(), max_independent_batch_size));
   }
-  std::array<context*, max_independent_batch_size> sorted;
-  std::copy(contexts.begin(), contexts.end(), sorted.begin());
-  const auto end = sorted.begin() + contexts.size();
-  std::sort(sorted.begin(), end, std::less<context*>{});
-  if (std::adjacent_find(sorted.begin(), end) != end) {
-    throw std::invalid_argument("independent packet requires a distinct context for every lane");
+  // Distinct contexts in one pass: mark each as running this script; a context met twice is already
+  // marked. Every mark is undone before anything else happens.
+  {
+    size_t marked = 0;
+    bool duplicate = false;
+    for (; marked < contexts.size(); ++marked) {
+      if (contexts[marked]->current_script == this) { duplicate = true; break; }
+      contexts[marked]->current_script = this;
+    }
+    for (size_t i = 0; i < marked; ++i) contexts[i]->current_script = nullptr;
+    if (duplicate) throw std::invalid_argument("independent batch requires a distinct context for every row");
+  }
+  // Without a column region nothing is grouped, so this is the ordered loop (same error semantics).
+  if (!packet_blocks) {
+    for (auto* ctx : contexts) process(ctx);
+    return;
   }
 
   struct root_frames {
@@ -175,20 +175,16 @@ void script_container::process_batch(std::span<context* const> contexts, const b
       if (const auto* block = detail::find_packet_block(packet_blocks.get(), *this, next)) {
         if (detail::run_packet_block(*block, *this, active, ready)) continue;
       }
-      if (const auto kernel = packet_kernel_at(next)) {
-        auto result = kernel(*this, next, active, ready);
-        if (result.error) {
-          failure = std::move(result.error);
-          active = active.first(result.lane);
-        }
-        continue;
-      }
     }
+    // No column work here: each ready lane runs on its own up to the next region start or its end.
+    const auto is_sync = [this](const size_t pc) { return pc < packet_sync.size() && packet_sync[pc] != 0; };
     const auto& cmd = cmds[next];
     for (size_t lane = 0; lane < active.size(); ++lane) {
       if (!ready.test(lane)) continue;
       try {
-        execute_command(cmd, active[lane], this);
+        auto* ctx = active[lane];
+        execute_command(cmd, ctx, this);
+        while (ctx->current_index < cmds.size() && !is_sync(ctx->current_index)) execute_command(cmds[ctx->current_index], ctx, this);
       } catch (...) {
         // Finish lower-index rows before reporting the first input-order error.
         failure = std::current_exception();
@@ -208,7 +204,7 @@ void script_container::shrink_to_fit() {
   lists.shrink_to_fit();
   types.shrink_to_fit();
   conversions.shrink_to_fit();
-  packet_instructions.shrink_to_fit();
+  packet_sync.shrink_to_fit();
   string_pool.shrink_to_fit();
 }
 
@@ -295,8 +291,23 @@ void container::describe(context* ctx, const description_callback_t& fn) const {
   };
 
   std::vector<eval_entry> table(block_descs.size());
+  // A top-level run on a private copy with a clean frame, and the list slots and stack room the script
+  // needs, whatever state the caller's context is in.
   context work = *ctx;
+  work.current_script = this;
   work.current_index = 0;
+  work.frame_base = work.arg_base = work.saved_base = work.list_base = 0;
+  work.execute_depth = 0;
+  work.callback_calls = 0;
+  work.stack.resize(0);
+  if (work.stack._data.size() < max_stack) { work.stack._data.resize(max_stack); work.stack._types.resize(max_stack); }
+  if (work.saved_stack._data.size() < max_saved) {
+    work.saved_stack._data.resize(max_saved);
+    work.saved_stack._types.resize(max_saved);
+    work.saved_stack._size = max_saved;
+  }
+  work.lists.reserve(std::max(max_lists, lists.size()));
+  if (work.lists.size() < lists.size()) work.lists.resize(lists.size());
   work.describing = true;
   bool stopped = false;
 
@@ -605,6 +616,10 @@ bool node_view::traverse(const container* scr, const size_t offset, const size_t
 }
 
 bool node_view::traverse(const container* scr, const fn_t& fn) {
+  // An empty container has no root node.
+  if (scr->block_descs.empty()) return true;
+  if (table.size() != scr->block_descs.size())
+    throw std::logic_error(std::format("node_view holds {} values for {} description nodes; call container::make_table first", table.size(), scr->block_descs.size()));
   const auto ret = traverse(scr, scr->block_descs.size()-1, 0, fn);
   stack.clear();
   return ret;

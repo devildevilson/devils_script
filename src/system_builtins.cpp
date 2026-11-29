@@ -102,8 +102,8 @@ static bool raweqs(const std::string_view& val1, const std::string_view& val2) n
 // Compare mixed types directly because the first operand is below the second.
 static bool raweqid(const script_int_t val1, const script_float_t val2) noexcept { return raweqd(script_float_t(val1), val2); }
 static bool raweqdi(const script_float_t val1, const script_int_t val2) noexcept { return raweqd(val1, script_float_t(val2)); }
-static bool raweq (const element_view& val1, const element_view& val2) noexcept { 
-  return val1 == val2;
+static bool raweq(const element_view& val1, const element_view& val2) {
+  return val1.type() == val2.type() && stack_values_equal(val1.type(), val1._mem, val2._mem);
 }
 
 static bool operator_or(const bool val1, const bool val2) noexcept { return val1 || val2; }
@@ -131,12 +131,12 @@ static script_float_t rawrndmix(const script_float_t v1, const script_float_t v2
 
 namespace detail {
 namespace {
-struct packet_rule { function_t scalar; packet_binding binding; };
+struct packet_rule { function_t scalar; const column_fold* fold; };
 
-template <auto f, packet_write write = packet_write::fold>
+template <auto f>
 constexpr auto packet_pair(const function_t safe, const function_t unsafe) {
-  const auto fold = write == packet_write::fold ? no_throw_fold<f>(std::make_index_sequence<utils::function_arguments_count<decltype(f)>>{}) : nullptr;
-  return std::array{packet_rule{safe, {&packet_math<f, true, write>, fold}}, packet_rule{unsafe, {&packet_math<f, false, write>, fold}}};
+  constexpr auto fold = no_throw_fold<f>(std::make_index_sequence<utils::function_arguments_count<decltype(f)>>{});
+  return std::array{packet_rule{safe, fold}, packet_rule{unsafe, fold}};
 }
 
 template <auto f>
@@ -162,13 +162,12 @@ template <typename From, typename To>
 To cast_number(const From value) noexcept { return To(value); }
 } // namespace
 
-packet_binding find_packet_binding(const function_t scalar) noexcept {
-  if (scalar == &pushchance) return {&packet_chance, nullptr};
+const column_fold* find_column_fold(const function_t scalar) noexcept {
   if (scalar == &convert<script_int_t, script_float_t> || scalar == &convert_unsafe<script_int_t, script_float_t>) {
-    return {nullptr, &column_fold_for<&cast_number<script_int_t, script_float_t>, 0>};
+    return &column_fold_for<&cast_number<script_int_t, script_float_t>, 0>;
   }
   if (scalar == &convert<bool, script_float_t> || scalar == &convert_unsafe<bool, script_float_t>) {
-    return {nullptr, &column_fold_for<&cast_number<bool, script_float_t>, 0>};
+    return &column_fold_for<&cast_number<bool, script_float_t>, 0>;
   }
   // Match the exact scalar thunk and safety mode to preserve consumer overloads.
   using namespace internal;
@@ -192,19 +191,15 @@ packet_binding find_packet_binding(const function_t scalar) noexcept {
     packet_pair<&rawmul>(&mul, &mul_unsafe), packet_pair<&rawnot>(&invb, &invb_unsafe),
     packet_pair<&rawneg>(&neg, &neg_unsafe), packet_pair<&rawpos>(&pos, &pos_unsafe),
     packet_pair<&operator_and>(&andbin, &andbin_unsafe),
-    packet_pair<&rawadd, packet_write::replace_first>(&sumsetstack, &sumsetstack_unsafe),
-    packet_pair<&rawmul, packet_write::replace_first>(&mulsetstack, &mulsetstack_unsafe),
-    packet_pair<&rawless, packet_write::push>(&cmplessd2, &cmplessd2_unsafe),
-    packet_pair<&rawlesseq, packet_write::push>(&cmplesseqd2, &cmplesseqd2_unsafe),
   };
   if (scalar != nullptr) {
     for (const auto& pair : bindings) {
       for (const auto& binding : pair) {
-        if (binding.scalar == scalar) return binding.binding;
+        if (binding.scalar == scalar) return binding.fold;
       }
     }
   }
-  return {};
+  return nullptr;
 }
 } // namespace detail
 
@@ -325,17 +320,32 @@ static ignore_value add_to(const thisctxlist& l, const any_stack &val) {
   return ignore_value{};
 }
 
+// List membership compares like `==` (and cmpeq2): floats within float_equality_epsilon and never NaN,
+// strings by content, objects with their operator== when they have one. List elements carry no tag of
+// their own; they have the list's type, which the parser has already matched to `val`.
+static bool list_element_equals(const stack_element& el, const any_stack& val) {
+  const auto type = val.type();
+  if (type == utils::type_name<script_float_t>())
+    return std::abs(el.get<script_float_t>() - val.view().get<script_float_t>()) < float_equality_epsilon;
+  if (type == utils::type_name<std::string_view>())
+    return el.get<std::string_view>() == val.view().get<std::string_view>();
+  return stack_values_equal(type, el.mem, val._mem);
+}
+
+static size_t list_find(const std::vector<stack_element>& list, const any_stack& val) {
+  size_t counter = 0;
+  for (; counter < list.size() && !list_element_equals(list[counter], val); ++counter) {}
+  return counter;
+}
+
 static bool is_in(const thisctxlist& l, const any_stack& val) {
   const auto& list = l.ctx->lists[l.idx];
-  size_t counter = 0;
-  for (; counter < list.size() && memcmp(list[counter].mem, val._mem, MAXIMUM_STACK_VAL_SIZE) != 0; ++counter) {}
-  return counter < list.size();
+  return list_find(list, val) < list.size();
 }
 
 static ignore_value remove_from(const thisctxlist& l, const any_stack& val) {
   auto& list = l.ctx->lists[l.idx];
-  size_t counter = 0;
-  for (; counter < list.size() && memcmp(list[counter].mem, val._mem, MAXIMUM_STACK_VAL_SIZE) != 0; ++counter) {}
+  const size_t counter = list_find(list, val);
   if (counter < list.size()) list.erase(list.begin() + counter);   // an absent value removes nothing
   return ignore_value{};
 }
@@ -360,7 +370,7 @@ static int64_t debug_assert(int64_t, context* ctx, const script_container* scr) 
 static int64_t debug_trace(int64_t, context* ctx, const script_container* scr) {
   const auto message = ctx->stack.safe_pop<std::string_view>();
   const auto loc = scr->loc_at(ctx);
-  ctx->trace(std::format("Script trace @ {}:{}: '{}' ({})", loc.line, loc.column, message, debug_environment(ctx, "trace", 1)));
+  if (!ctx->describing) ctx->trace(std::format("Script trace @ {}:{}: '{}' ({})", loc.line, loc.column, message, debug_environment(ctx, "trace", 1)));
   return -1;
 }
 // Append the callee's empty list frame.
@@ -402,10 +412,30 @@ static int64_t writeback_arg_to_arg(int64_t arg, context* ctx, const script_cont
   return 0;
 }
 
-// Consume arguments from the stack top and run the callee above the caller's frame.
+static constexpr uint32_t execute_shape(const size_t nargs, const size_t nlists) noexcept {
+  return uint32_t(nargs) | (uint32_t(nlists) << 16);
+}
+
+// FNV-1a over the names and types of the callee's arguments and lists. Arguments are bound to slots by
+// name at compile time, so a renamed or retyped argument breaks the caller as surely as a missing one.
+static int64_t execute_signature(const script_container* sub) noexcept {
+  uint64_t h = UINT64_C(14695981039346656037);
+  const auto mix = [&h](const std::string_view s) {
+    for (const char c : s) { h ^= uint8_t(c); h *= UINT64_C(1099511628211); }
+    h ^= 0xff; h *= UINT64_C(1099511628211);   // separator: ("ab","c") != ("a","bc")
+  };
+  for (size_t i = 0; i < sub->args.size(); ++i) { mix(sub->get_arg_name(i)); mix(sub->args[i].type); }
+  for (size_t i = 0; i < sub->lists.size(); ++i) { mix(sub->get_list_name(i)); mix(sub->lists[i].type); }
+  return int64_t(h);
+}
+
+// Consume arguments from the stack top and run the callee above the caller's frame. The two commands
+// after this one are immediate data: the callee's shape and signature when the caller was compiled.
 static int64_t execute_script(int64_t arg, context* ctx, const script_container* scr) {
   const auto* sub = reinterpret_cast<const script_container*>(static_cast<intptr_t>(arg));
   if (ctx->describing) throw context::description_unavailable{};
+  const auto [shape, type_index] = unpack2(scr->cmds[ctx->current_index + 1].arg);
+  const size_t compiled_nargs = uint32_t(shape) & 0xffff;
   const auto old_index = ctx->current_index;
   const auto old_frame = ctx->frame_base;
   const auto old_arg = ctx->arg_base;
@@ -413,14 +443,26 @@ static int64_t execute_script(int64_t arg, context* ctx, const script_container*
   const auto old_list = ctx->list_base;
   const auto old_return = ctx->_return_value;
   const auto old_size = ctx->stack.size();
-  if (ctx->execute_depth >= context::max_execute_depth)
-    scr->error_at(ctx, std::format("'execute' of '{}' nests deeper than {} scripts (recursion?)", sub->get_name(), context::max_execute_depth));
   struct depth_guard {
     size_t& depth;
     explicit depth_guard(size_t& depth) : depth(depth) { ++depth; }
     ~depth_guard() { --depth; }
-  } depth(ctx->execute_depth);
+  };
   try {
+  // Inside the try: list_frame_enter / swap_bound_list already ran, and the handler below undoes them.
+  if (ctx->execute_depth >= context::max_execute_depth)
+    scr->error_at(ctx, std::format("'execute' of '{}' nests deeper than {} scripts (recursion?)", sub->get_name(), context::max_execute_depth));
+  const depth_guard depth(ctx->execute_depth);
+  // The callee may have been re-parsed in place (a recursive script) since the caller was compiled.
+  const auto compiled_return = scr->types[size_t(type_index)];
+  if (uint32_t(shape) != execute_shape(sub->args.size(), sub->lists.size()) || compiled_return != sub->return_type)
+    scr->error_at(ctx, std::format("'execute' target '{}' changed since this script was compiled ({} arguments, {} lists, returns '{}'; "
+                                   "compiled against {} arguments, {} lists, returns '{}'); recompile the caller",
+                                   sub->get_name(), sub->args.size(), sub->lists.size(), sub->return_type,
+                                   compiled_nargs, uint32_t(shape) >> 16, compiled_return));
+  if (scr->cmds[ctx->current_index + 2].arg != execute_signature(sub))
+    scr->error_at(ctx, std::format("'execute' target '{}' changed since this script was compiled (names or types of its arguments "
+                                   "or lists); recompile the caller", sub->get_name()));
   const size_t nargs = sub->args.size();
 
   // Place callee arguments above the caller arguments for later write-back.
@@ -459,6 +501,7 @@ static int64_t execute_script(int64_t arg, context* ctx, const script_container*
   // Clear saved types so reads before writes fail the type check.
   for (size_t i = 0; i < nsaved; ++i) ctx->saved_stack._types[new_saved_base + i] = std::string_view();
   ctx->current_index = 0;
+  ctx->entering_script = sub;     // the one nested entry process() accepts on a running context
   sub->process(ctx);             // process() saves/restores current_script itself
 
   const any_stack result = ctx->_return_value;
@@ -470,7 +513,7 @@ static int64_t execute_script(int64_t arg, context* ctx, const script_container*
   ctx->saved_base = saved_saved_base;
   ctx->list_base = saved_list_base;
   ctx->_return_value = saved_return;
-  ctx->current_index = saved_index;
+  ctx->current_index = saved_index + 2;   // step over the shape and signature slots
 
   if (!type_is_void(sub->return_type)) {
     stack_element rel;
@@ -486,10 +529,10 @@ static int64_t execute_script(int64_t arg, context* ctx, const script_container*
     ctx->saved_base = old_saved;
     ctx->list_base = old_list;
     ctx->_return_value = old_return;
-    ctx->stack._size = old_size - sub->args.size();
+    ctx->stack._size = old_size - compiled_nargs;
     // Unwind the list frame on failure, retaining completed list mutations.
     // Skip scalar write-backs when the call fails.
-    for (size_t i = old_index + 1; i < scr->cmds.size(); ++i) {
+    for (size_t i = old_index + 3; i < scr->cmds.size(); ++i) {   // past the shape and signature slots
       const auto& cmd = scr->cmds[i];
       if (cmd.fp == &writeback_arg_to_saved || cmd.fp == &writeback_arg_to_arg) continue;
       if (cmd.fp == &swap_bound_list) { swap_bound_list(cmd.arg, ctx, scr); continue; }
@@ -555,6 +598,8 @@ void system::init_basic_functions() {
     scr->cmds.emplace_back(&internal::debug_assert, INT64_C(0));
     ctx->pop();
     ctx->pop();
+    // No value, like ctx_save: a value block skips it, so debug helpers work in any block.
+    ctx->push<ignore_value>();
     return args.size();
   });
 
@@ -570,6 +615,7 @@ void system::init_basic_functions() {
 
     scr->cmds.emplace_back(&internal::debug_trace, INT64_C(0));
     ctx->pop();
+    ctx->push<ignore_value>();   // see assert
     return args.size();
   });
 
@@ -692,8 +738,16 @@ void system::init_basic_functions() {
         scalar_inout.push_back({ slot, is_saved, caller_idx });
       }
     }
-    if (matched != provided.size())
-      sys->raise_error(std::format("'execute' target '{}' received an unknown argument", script_name));
+    if (matched != provided.size()) {
+      for (size_t i = 0; i < provided.size(); ++i) {
+        const auto pname = provided[i].first;
+        for (size_t j = 0; j < i; ++j)
+          if (provided[j].first == pname) sys->raise_error(std::format("'execute' argument '{}' of '{}' is given more than once", pname, script_name));
+        bool known = false;
+        for (size_t slot = named_base; slot < nargs && !known; ++slot) known = sub->get_arg_name(slot) == pname;
+        if (!known) sys->raise_error(std::format("'execute' target '{}' has no argument '{}'", script_name, pname));
+      }
+    }
 
     const auto ret = sub->return_type;
     if (!type_is_void(ret) && type_is_void(ctx->expected_type))
@@ -706,6 +760,17 @@ void system::init_basic_functions() {
     if (nlists > 0) scr->cmds.emplace_back(container::command(&internal::list_frame_enter, int64_t(nlists)));
     for (const auto& b : list_bindings) scr->cmds.emplace_back(container::command(&internal::swap_bound_list, swap_arg(b)));
     scr->cmds.emplace_back(container::command(&internal::execute_script, int64_t(reinterpret_cast<intptr_t>(sub))));
+    // The callee's shape and signature as compiled here, checked at run time: the opcode holds only a
+    // pointer to a container the caller does not own.
+    {
+      auto itr = std::find(scr->types.begin(), scr->types.end(), ret);
+      if (itr == scr->types.end()) itr = scr->types.insert(itr, ret);
+      const size_t shape_slot = scr->cmds.size();
+      scr->cmds.emplace_back(container::command(&list_op_data,
+        pack2(int32_t(internal::execute_shape(nargs, nlists)), int32_t(itr - scr->types.begin()))));
+      scr->cmds.emplace_back(container::command(&list_op_data, internal::execute_signature(sub)));
+      sys->record_data_slots(ctx, shape_slot, 2);
+    }
     // Write bound scalars back from the retained argument frame.
     for (const auto& b : scalar_inout)
       scr->cmds.emplace_back(container::command(
@@ -728,7 +793,17 @@ void system::init_basic_functions() {
     return args.size();
   });
 
-  RFI(internal::value_or)("value_or", {}, [](emitter& e, const command_block& args, const std::vector<std::string> &) -> size_t {
+  // Fixed-arity builtins with hand-written argument parsing: anything after the last argument is an error.
+  const auto reject_extra_arguments = [](const system* sys, const command_block& args, size_t offset) {
+    while (offset < args.size()) {
+      const auto extra = command_block(args, offset);
+      offset += extra.size();
+      if (extra.name() == custom_description_constant) continue;
+      sys->raise_error(std::format("Too many arguments for function '{}'", args.name()));
+    }
+  };
+
+  RFI(internal::value_or)("value_or", {}, [reject_extra_arguments](emitter& e, const command_block& args, const std::vector<std::string> &) -> size_t {
     [[maybe_unused]] const auto sys = e.sys; [[maybe_unused]] const auto ctx = e.ctx; [[maybe_unused]] const auto scr = e.scr;
     if (ctx->ftype != function_type::lvalue) sys->raise_error(std::format("'value_or' expected to be lvalue"));
     if (type_is_void(ctx->expected_type)) sys->raise_error(std::format("Could not use 'value_or' in this context, is it effect block?"));
@@ -768,6 +843,7 @@ void system::init_basic_functions() {
         sys->raise_error(std::format("'value_or' default returns '{}', but its value returns '{}'", ctx->top(), second_arg_value_type));
       sys->setup_type_conversion(ctx, scr, ctx->top(), second_arg_value_type);
     }
+    reject_extra_arguments(sys, args, offset);
     e.bind(end);
 
     // Return the common type from the branch compiler.
@@ -777,6 +853,11 @@ void system::init_basic_functions() {
     return args.size();
   });
   
+  const auto is_service_scope = [](const std::string_view type) {
+    return type == utils::type_name<internal::thisarg>() || type == utils::type_name<internal::thisctx>() ||
+           type == utils::type_name<internal::thisctxlist>();
+  };
+
   RFI(internal::thisfn)("this", {}, [](emitter& e, const command_block& args, const std::vector<std::string>&) -> size_t {
     [[maybe_unused]] const auto sys = e.sys; [[maybe_unused]] const auto ctx = e.ctx; [[maybe_unused]] const auto scr = e.scr;
     if (ctx->scope_stack.size() == 0) sys->raise_error(std::format("Function 'this' requires at least 1 element in scope_stack"));
@@ -792,12 +873,17 @@ void system::init_basic_functions() {
     return args.size();
   });
   
-  RFI(internal::prevfn)("prev", {}, [](emitter& e, const command_block& args, const std::vector<std::string>&) -> size_t {
+  RFI(internal::prevfn)("prev", {}, [is_service_scope](emitter& e, const command_block& args, const std::vector<std::string>&) -> size_t {
     [[maybe_unused]] const auto sys = e.sys; [[maybe_unused]] const auto ctx = e.ctx; [[maybe_unused]] const auto scr = e.scr;
-    if (ctx->scope_stack.size() <= 1 + ctx->prev_chaining) sys->raise_error(std::format("Function 'prev' requires at least 2 elements in scope_stack"));
+    // `prev` walks the objects a script moved through; the service scopes `ctx`, `ctx:list` and
+    // `ctx:arg` do not count.
+    std::vector<size_t> visible;
+    visible.reserve(ctx->scope_stack.size());
+    for (const auto idx : ctx->scope_stack) if (!is_service_scope(ctx->stack_types[size_t(idx)])) visible.push_back(size_t(idx));
+    if (visible.size() <= 1 + ctx->prev_chaining) sys->raise_error(std::format("Function 'prev' has no previous scope here"));
 
-    // `prev_chaining` lets repeated `prev.prev` walk outward through scope_stack.
-    const size_t scope_index = ctx->scope_stack[((ctx->scope_stack.size()-1)-ctx->prev_chaining)-1];
+    // `prev_chaining` lets repeated `prev.prev` walk outward through the visible scopes.
+    const size_t scope_index = visible[((visible.size()-1)-ctx->prev_chaining)-1];
     sys->push_basic_function(ctx, scr, basicf::pushprev, scope_index);
     ctx->push(ctx->stack_types[scope_index]);
 
@@ -812,22 +898,15 @@ void system::init_basic_functions() {
   });
 
   // Skip internal ctx/list scopes and return the nearest user-visible outer scope.
-  RFI(internal::prevfn)("outer", {}, [](emitter& e, const command_block& args, const std::vector<std::string>&) -> size_t {
+  RFI(internal::prevfn)("outer", {}, [is_service_scope](emitter& e, const command_block& args, const std::vector<std::string>&) -> size_t {
     [[maybe_unused]] const auto sys = e.sys; [[maybe_unused]] const auto ctx = e.ctx; [[maybe_unused]] const auto scr = e.scr;
-    size_t counter = 0;
     size_t fin_index = SIZE_MAX;
     for (auto itr = ctx->scope_stack.rbegin(); itr != ctx->scope_stack.rend(); ++itr) {
       const size_t idx = *itr;
-      const auto &curtype = ctx->stack_types[idx];
-      if (curtype != utils::type_name<internal::thisarg>() && 
-          curtype != utils::type_name<internal::thisctx>() && 
-          curtype != utils::type_name<internal::thisctxlist>()
-      ) {
+      if (!is_service_scope(ctx->stack_types[idx])) {
         fin_index = idx;
         break;
       }
-
-      counter += 1;
     }
 
     if (fin_index == SIZE_MAX) throw std::runtime_error(std::format("'outer' could not find any valuable scope in this context"));
@@ -837,20 +916,16 @@ void system::init_basic_functions() {
 
     if (args.size() == 1) return args.size();
 
-    const size_t prev_value = ctx->prev_chaining;
-    ctx->prev_chaining += counter;
-    
+    // `prev` counts visible scopes only, so the service scopes `outer` skipped need no correction.
     ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
     sys->fold_block(ctx, scr, args, basicf::invalid);
     sys->scope_exit(ctx, scr, 1);
-
-    ctx->prev_chaining = prev_value;
 
     return args.size();
   });
 
   // Equality is type-directed because script values can be bool, number, string, or object handles.
-  const auto eqfn = [](emitter& e, const command_block& args, const std::vector<std::string>&) -> size_t {
+  const auto eqfn = [reject_extra_arguments](emitter& e, const command_block& args, const std::vector<std::string>&) -> size_t {
     [[maybe_unused]] const auto sys = e.sys; [[maybe_unused]] const auto ctx = e.ctx; [[maybe_unused]] const auto scr = e.scr;
     const auto expected = utils::type_name<element_view>();
     size_t offset = 1;
@@ -867,6 +942,7 @@ void system::init_basic_functions() {
       offset += sys->parse_arg<element_view>(ctx, scr, cb, 1, expected, std::string_view(), {});
     } while (ctx->pop_while_ignore());
     const auto second_type = ctx->top();
+    reject_extra_arguments(sys, args, offset);
 
     if (type_is_bool(first_type) && type_is_bool(second_type)) {
       ADD_CMD(internal::raweqb)(sys, scr);
@@ -929,16 +1005,19 @@ void system::init_basic_functions() {
     const auto exp = ctx->expected_type;
     if (type_is_string(exp) || type_is_object(exp)) sys->raise_error(std::format("Current language design makes 'select' meaningless in string and object blocks"));
 
-    const bool requires_at_least_one_value = type_is_bool(exp) || type_is_fundamental(exp);
+    // Any value context needs a value on every path: an unconditional last block.
+    const bool requires_at_least_one_value = !type_is_void(exp);
 
     auto end = e.make_label();   // a matched clause jumps past all the rest
 
     const auto kids = args.children();
+    if (requires_at_least_one_value && kids.begin() == kids.end()) sys->raise_error("'select' used as a value needs at least one block");
     for (auto it = kids.begin(); it != kids.end(); ++it) {
       const auto block = *it;
       const bool last_block = it.is_last();
 
       const auto cond = block.find("condition");
+      const system::condition_claim claim(ctx->consumed_conditions, cond);   // the clause's guard, evaluated here
       if (requires_at_least_one_value && !last_block && cond.empty()) sys->raise_error(std::format("Each script block in 'select' except last one requires 'condition'"));
       if (requires_at_least_one_value && last_block && !cond.empty()) sys->raise_error(std::format("Last script block in 'select' must not contain 'condition'"));
 
@@ -984,6 +1063,7 @@ void system::init_basic_functions() {
     for (const auto& block : args.children()) {
       const auto cond = block.find("condition");
       if (cond.empty()) sys->raise_error(std::format("Each script block in 'sequence' requires 'condition'"));
+      const system::condition_claim claim(ctx->consumed_conditions, cond);   // the clause's guard, evaluated here
 
       sys->dispatch_node(ctx, scr, cond, "AND"); // condition would generate a description
       e.jump_to(basicf::condjump, end);
@@ -1042,7 +1122,8 @@ void system::init_basic_functions() {
     if (type_is_bool(switch_type) || type_is_void(switch_type) || type_is_ignore(switch_type))
       sys->raise_error(std::format("'switch' cannot compare values of type '{}'", switch_type));
 
-    ctx->scope_stack.push_back(switch_index);
+    // `switch` is sugar for a `select` whose conditions are `value == case value`: the switch value is
+    // a temporary operand, not a scope.
     auto end = e.make_label();
     bool has_case = false;
     bool has_default = false;
@@ -1104,7 +1185,8 @@ void system::init_basic_functions() {
     if (!has_default && !exp_is_void) scr->cmds.push_back(container::command(&switch_no_match, INT64_C(0)));
 
     e.bind(end);
-    sys->scope_exit(ctx, scr, 1);
+    sys->push_basic_function(ctx, scr, basicf::erase, int64_t(switch_index));
+    ctx->erase(switch_index);
     if (!exp_is_void) ctx->push(exp);
 
     return args.size();
@@ -1127,6 +1209,10 @@ void system::init_basic_functions() {
     const auto exp = ctx->expected_type;
 
     const bool is_void = type_is_void(exp);
+    {
+      const auto kids = args.children();
+      if (!is_void && kids.begin() == kids.end()) sys->raise_error("'random' used as a value needs at least one weighted block");
+    }
 
     auto end = e.make_label();   // a chosen weighted branch jumps past the rest
     std::vector<size_t> values_indicies;

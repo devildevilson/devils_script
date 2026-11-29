@@ -86,13 +86,25 @@ public:
       block_kind kind = block_kind::node;
     };
 
+    // Token text with stable addresses (a deque never moves its elements): the semantic pass holds
+    // views into it while scope-path splits add tokens. `offset` of a token_ref is the token's index.
+    struct token_pool {
+      std::deque<std::string> items;
+      size_t bytes = 0;
+
+      token_ref store(std::string_view text, size_t line, size_t column);
+      std::string_view text(const token_ref& token) const noexcept;
+      void clear() noexcept { items.clear(); bytes = 0; }
+    };
+
     std::vector<block> output;
-    std::string token_storage;
+    token_pool token_storage;
 
     rpn_conversion_ctx() = default;
     rpn_conversion_ctx(rpn_conversion_ctx&&) = default;
     rpn_conversion_ctx& operator=(rpn_conversion_ctx&&) = default;
-    // Overload trials start with empty scratch. Existing blocks still reference the original tokens.
+    // A copy is fresh scratch: parse_context is copied per overload trial. Blocks built before the copy
+    // keep pointing at the original pool, which the trial does not touch.
     rpn_conversion_ctx(const rpn_conversion_ctx&) noexcept {}
     rpn_conversion_ctx& operator=(const rpn_conversion_ctx&) noexcept { output.clear(); token_storage.clear(); return *this; }
 
@@ -114,10 +126,10 @@ public:
 
   struct command_block {
     std::span<rpn_conversion_ctx::block> data;
-    const std::string* token_storage = nullptr;
+    const rpn_conversion_ctx::token_pool* token_storage = nullptr;
 
     command_block() noexcept;
-    command_block(const std::span<rpn_conversion_ctx::block> &data, const std::string* token_storage) noexcept;
+    command_block(const std::span<rpn_conversion_ctx::block> &data, const rpn_conversion_ctx::token_pool* token_storage) noexcept;
     command_block(const command_block& block, const size_t index) noexcept;
     command_block find(const std::string_view &name) const;
     command_block at(const size_t index) const;
@@ -185,6 +197,14 @@ public:
     // Discard warnings from rejected overload candidates.
     std::vector<std::string> warnings;
 
+    // Who evaluates a block's own `condition` (see system::fold_block). A block normally checks it at
+    // its start, in its own scope. `consumed_conditions` lists conditions a parent or a clause
+    // (select, sequence, a conditional fold term) has already evaluated; `delegated_conditions` lists
+    // conditions of value children whose parent accepts an invalid element as "skipped".
+    // Both hold command_block::data pointers of the condition blocks.
+    std::vector<const void*> consumed_conditions;
+    std::vector<const void*> delegated_conditions;
+
     // Immediate data can resemble opcodes. Skip these slots during optimization.
     std::vector<size_t> data_slots;
 
@@ -210,6 +230,20 @@ public:
     std::string_view return_type;
     std::string_view root_type;
     bool initialized;
+
+    // Streaming parse (system::parse over a tavl::parser). Every accepted row is compiled together with
+    // the rows before it, through the same path as a whole-text parse, so a streamed script is the
+    // script its accepted text would be. `stream_source` holds that text at its original offsets:
+    // rejected rows are blanked, newlines kept, so positions in errors stay the same.
+    using whole_compile_t = void (*)(const system& sys, std::string_view name, std::string_view text,
+                                     const parse_context& settings, container& out, std::vector<std::string>& warnings);
+    whole_compile_t whole_compile = nullptr;
+    std::string stream_source;
+    size_t stream_consumed = 0;
+    size_t stream_rows = 0;                        // accepted rows
+    std::vector<std::string> stream_warnings;      // warnings already reported for earlier rows
+    // The script state every recompilation uses; drawn from the system once per streamed script.
+    std::optional<uint64_t> fixed_script_state;
 
     parse_context() noexcept;
 
@@ -253,6 +287,21 @@ public:
   };
 
   using parse_ctx = parse_context;
+
+  // Marks a condition as consumed or delegated for the duration of a child's compilation.
+  class condition_claim {
+  public:
+    condition_claim(std::vector<const void*>& list, const command_block& cond);
+    ~condition_claim() noexcept;
+    condition_claim(const condition_claim&) = delete;
+    condition_claim& operator=(const condition_claim&) = delete;
+  private:
+    std::vector<const void*>* list;
+    bool active;
+  };
+  // True when `child` checks its own condition: an anonymous `{ ... }` block, or the body of a call
+  // that opens an object scope (`liege = { condition = ..., ... }`, `this`, `prev`, `outer`).
+  bool child_folds_own_condition(const command_block& child) const;
 
   // Emit instructions and patch forward jumps against the current parse state.
   struct emitter {
@@ -540,6 +589,14 @@ public:
   template <typename RETURN_T, typename ROOT_T>
   container parse(std::string_view name, std::string_view text) const;
 
+  // The body of a whole-text parse on a prepared parse_context; throws on error and leaves the
+  // warnings in ctx.warnings. Shared by parse(name, text) and the streaming parse.
+  template <typename RETURN_T, typename ROOT_T>
+  void compile_text(std::string_view name, std::string_view text, parse_context& ctx, container& scr) const;
+  template <typename RETURN_T, typename ROOT_T>
+  static void compile_whole(const system& sys, std::string_view name, std::string_view text,
+                            const parse_context& settings, container& out, std::vector<std::string>& warnings);
+
   std::tuple<tavl::event, tavl::error> parse(std::string_view name, tavl::parser& p, parse_context& ctx, container& c) const;
 
   template <typename RETURN_T, typename ROOT_T>
@@ -593,6 +650,7 @@ private:
   };
   std::optional<conversion_path> find_conversion_path(std::string_view from, std::string_view to) const;
   const command_data* resolve_function(parse_ctx* ctx, container* scr, const command_block& block, const std::string_view& name) const;
+  std::tuple<tavl::event, tavl::error> parse_streamed_row(tavl::parser& p, parse_context& ctx, container& c, tavl::event ev, tavl::error err) const;
 
   uint64_t seed;
   // Atomic parse count for per-script seeds on a shared system.

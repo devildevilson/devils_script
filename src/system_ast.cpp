@@ -17,6 +17,13 @@
 
 namespace devils_script {
 
+namespace {
+// "@ line:column: " for a known position, as compile errors are reported; nothing when unknown.
+std::string at(const size_t line, const size_t column) {
+  return line == 0 ? std::string() : std::format("@ {}:{}: ", line, column);
+}
+}
+
 std::tuple<system::rpn_conversion_ctx::token_ref, size_t> system::rpn_conversion_ctx::convert_scope(const std::string_view& expr, block* arr, const size_t max_size, const size_t line, const size_t column) {
   using kind = block_kind;
 
@@ -25,7 +32,7 @@ std::tuple<system::rpn_conversion_ctx::token_ref, size_t> system::rpn_conversion
     size_t piece_start = 0;
     for (size_t i = 0; i <= expr.size(); ++i) {
       if (i < expr.size() && expr[i] != '.' && expr[i] != ':') continue;
-      if (i == piece_start) throw std::runtime_error(std::format("Malformed scope path '{}': empty element", expr));
+      if (i == piece_start) throw std::runtime_error(at(line, column) + std::format("Malformed scope path '{}': empty element", expr));
       piece_start = i + 1;
     }
   }
@@ -33,17 +40,17 @@ std::tuple<system::rpn_conversion_ctx::token_ref, size_t> system::rpn_conversion
   size_t counter = 0;
   std::array<std::string_view, 16> dot_arr;
   const size_t count = utils::string::split(expr, ".", dot_arr.data(), dot_arr.size());
-  if (count == SIZE_MAX) throw std::runtime_error(std::format("Could not parse expr '{}', too many dots", expr));
+  if (count == SIZE_MAX) throw std::runtime_error(at(line, column) + std::format("Could not parse expr '{}', too many dots", expr));
 
   size_t size = 0;
   token_ref lfn;
   for (size_t i = 0; i < count; ++i) {
-    if (lfn.offset != SIZE_MAX) throw std::runtime_error(std::format("Could not parse expr '{}', found scope call stack after left value function", expr));
-    if (counter >= max_size) throw std::runtime_error(std::format("Could not parse expr '{}', not enough 'block' memory ({})", expr, max_size));
+    if (lfn.offset != SIZE_MAX) throw std::runtime_error(at(line, column) + std::format("Could not parse expr '{}', found scope call stack after left value function", expr));
+    if (counter >= max_size) throw std::runtime_error(at(line, column) + std::format("Could not parse expr '{}', not enough 'block' memory ({})", expr, max_size));
 
     std::array<std::string_view, 3> colon_arr;
     const size_t colon_count = utils::string::split(dot_arr[i], ":", colon_arr.data(), colon_arr.size());
-    if (colon_count == SIZE_MAX) throw std::runtime_error(std::format("Could not parse expr '{}' in lvalue '{}', too many colons", dot_arr[i], expr));
+    if (colon_count == SIZE_MAX) throw std::runtime_error(at(line, column) + std::format("Could not parse expr '{}' in lvalue '{}', too many colons", dot_arr[i], expr));
 
     arr[counter] = { store_token(colon_arr[0], line, column), 1, kind::scope_path }; counter += 1;
     size += 1;
@@ -69,17 +76,26 @@ std::tuple<system::rpn_conversion_ctx::token_ref, size_t> system::rpn_conversion
 }
 
 std::string_view system::rpn_conversion_ctx::token_text(const token_ref& token) const noexcept {
-  if (token.offset == SIZE_MAX) return std::string_view();
-  if (token.offset + token.size > token_storage.size()) return std::string_view();
-  return std::string_view(token_storage).substr(token.offset, token.size);
+  return token_storage.text(token);
 }
 
 auto system::rpn_conversion_ctx::store_token(std::string_view text, const size_t line, const size_t column) -> token_ref {
-  if (text.empty()) return token_ref{ token_storage.size(), 0, line, column };
+  return token_storage.store(text, line, column);
+}
 
-  const size_t offset = token_storage.size();
-  token_storage.append(text.data(), text.size());
-  return token_ref{ offset, text.size(), line, column };
+auto system::rpn_conversion_ctx::token_pool::store(std::string_view text, const size_t line, const size_t column) -> token_ref {
+  // An empty token needs no storage; it reads back as empty through its zero size.
+  if (text.empty()) return token_ref{ items.size(), 0, line, column };
+  items.emplace_back(text);
+  bytes += text.size();
+  return token_ref{ items.size() - 1, text.size(), line, column };
+}
+
+std::string_view system::rpn_conversion_ctx::token_pool::text(const token_ref& token) const noexcept {
+  if (token.offset >= items.size() || token.size == 0) return std::string_view();
+  const auto& item = items[token.offset];
+  if (token.size > item.size()) return std::string_view();
+  return std::string_view(item).substr(0, token.size);
 }
 
 namespace {
@@ -176,7 +192,8 @@ void system::rpn_conversion_ctx::normalize_row(const tavl::node* row, std::strin
     if (op == "=" || op == "?=") {            // call/assignment: lhs = function, rhs = its argument
       const auto ch = node_children(row);
       if (ch.size() != 2 || ch[0]->type != tavl::node_type::token)
-        throw std::runtime_error(std::format("Assignment operator '{}' expects a plain function name on the left side", op));
+        throw std::runtime_error(at(row->token.span.line, row->token.span.column) +
+                                 std::format("Assignment operator '{}' expects a plain function name on the left side", op));
       lvalue = node_text(ch[0], src);          // lhs is a single token (scope paths arrive whole)
       lvalue_line = ch[0]->token.span.line;
       lvalue_column = ch[0]->token.span.column;
@@ -224,9 +241,10 @@ size_t system::rpn_conversion_ctx::normalize_call(std::string_view lvalue, const
   const size_t lfn_size = lfn_index != SIZE_MAX ? 1 : 0;
   for (size_t i = cur_size; i < cur_size + lvalue_tokens_count; i += direct_child_count(output.data() + i, output.size() - i) + 1)
     output[i].size += size + lfn_size;
-  // Mark each traversed scope for a guarded call.
+  // Mark each traversed scope for a guarded call: `a.b ?= {...}` and `a.b:effect ?= x` both skip when a
+  // scope on the way is invalid.
   const bool nullable_path = nullable_call && lvalue_is_empty;
-  if (nullable_path) {
+  if (nullable_call && lvalue_tokens_count > 0) {
     for (size_t i = cur_size; i < cur_size + lvalue_tokens_count; ++i)
       if (output[i].kind == block_kind::scope_path) output[i].kind = block_kind::nullable_call;
   }
@@ -249,11 +267,13 @@ size_t system::rpn_conversion_ctx::normalize_expr(const tavl::node* n, std::stri
     const auto ch = node_children(n);
     const auto op = node_text(n, src);
     if (op == "=" || op == "?=")
-      throw std::runtime_error(std::format("Assignment operator '{}' is not allowed inside expressions", op));
+      throw std::runtime_error(std::format("@ {}:{}: Assignment operator '{}' is not allowed inside expressions; write a call inside an expression as 'name{{ ... }}' or 'name( ... )'",
+                                           n->token.span.line, n->token.span.column, op));
 
     if (op.empty()) {                                 // call f(...) / f{...}: pair with empty op token
       if (ch[0]->type != tavl::node_type::token)
-        throw std::runtime_error("A call needs a function name before its arguments, not an expression");
+        throw std::runtime_error(std::format("@ {}:{}: A call needs a function name before its arguments, not an expression",
+                                             n->token.span.line, n->token.span.column));
       const auto callee = node_text(ch[0], src);
       const auto& sp = ch[0]->token.span;
       // Lower braced calls like assignment rows and positional calls by argument.
@@ -292,7 +312,8 @@ size_t system::rpn_conversion_ctx::normalize_expr(const tavl::node* n, std::stri
   // Require one value per expression group. Calls handle argument lists separately.
   const auto elements = node_children(n);
   if (elements.size() != 1)
-    throw std::runtime_error(std::format("A '{}' group in an expression must hold exactly one value, found {}",
+    throw std::runtime_error(std::format("@ {}:{}: A '{}' group in an expression must hold exactly one value, found {}",
+                                         n->token.span.line, n->token.span.column,
                                          n->type == tavl::node_type::array ? "[]" : "()", elements.size()));
   return normalize_expr(elements[0], src);
 }
@@ -303,7 +324,7 @@ void system::rpn_conversion_ctx::clear() {
 }
 
 system::command_block::command_block() noexcept {}
-system::command_block::command_block(const std::span<rpn_conversion_ctx::block>& data, const std::string* token_storage) noexcept : data(data), token_storage(token_storage) {}
+system::command_block::command_block(const std::span<rpn_conversion_ctx::block>& data, const rpn_conversion_ctx::token_pool* token_storage) noexcept : data(data), token_storage(token_storage) {}
 system::command_block::command_block(const command_block& block, const size_t index) noexcept {
   if (index < block.size()) {
     data = std::span(&block.data[index], block.data[index].size);
@@ -315,9 +336,7 @@ system::command_block system::command_block::find(const std::string_view& name) 
   size_t counter = 1;
   while (counter < data.size()) {
     if (token_storage != nullptr) {
-      const auto& token = data[counter].token;
-      if (token.offset != SIZE_MAX && token.offset + token.size <= token_storage->size() &&
-          std::string_view(*token_storage).substr(token.offset, token.size) == name) return command_block(*this, counter);
+      if (token_storage->text(data[counter].token) == name) return command_block(*this, counter);
     }
     counter += data[counter].size;
   }
@@ -337,9 +356,7 @@ system::command_block system::command_block::at(const size_t index) const {
 
 std::string_view system::command_block::name() const {
   if (data.empty() || token_storage == nullptr) return std::string_view();
-  const auto& token = data[0].token;
-  if (token.offset == SIZE_MAX || token.offset + token.size > token_storage->size()) return std::string_view();
-  return std::string_view(*token_storage).substr(token.offset, token.size);
+  return token_storage->text(data[0].token);
 }
 size_t system::command_block::line() const { return data.empty() ? 0 : data[0].token.line; }
 size_t system::command_block::column() const { return data.empty() ? 0 : data[0].token.column; }

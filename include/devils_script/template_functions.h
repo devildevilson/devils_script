@@ -30,6 +30,8 @@ struct is_script_function<script_function<R(Arg)>> : std::true_type {};
 template <typename T>
 constexpr bool is_script_function_v = is_script_function<std::remove_cvref_t<T>>::value;
 
+// A call's scope argument is a slot in the running script's own frame: scope reads add
+// ctx->frame_base, or an `execute`d script would read its caller's slot.
 template <size_t OFF, size_t COUNT, auto f, typename HT, is_valid_t<HT> vt, size_t... I>
 int64_t invoke_mathfunc(int64_t val, context* ctx, const script_container* scr, std::index_sequence<I...>);
 
@@ -76,15 +78,6 @@ int64_t userfunc(int64_t val, context* ctx, const script_container* scr);
 template <auto f, typename HT, is_valid_t<HT> vt = nullptr>
 int64_t useriter(int64_t val, context* ctx, const script_container* scr);
 
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t useriter_effect(int64_t val, context* ctx, const script_container* scr);
-
-template <auto f, typename HT, is_valid_t<HT> vt, bool has_count>
-int64_t useriter_condition(int64_t val, context* ctx, const script_container* scr);
-
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t useriter_numeric(int64_t val, context* ctx, const script_container* scr);
-
 template <typename FROM, typename TO>
 int64_t convert(int64_t, context*, const script_container*);
 
@@ -97,20 +90,8 @@ int64_t userfunc_unsafe(int64_t val, context* ctx, const script_container* scr);
 template <auto f, typename HT, is_valid_t<HT> vt = nullptr>
 int64_t useriter_unsafe(int64_t val, context* ctx, const script_container* scr);
 
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t useriter_effect_unsafe(int64_t val, context* ctx, const script_container* scr);
-
-template <auto f, typename HT, is_valid_t<HT> vt, bool has_count>
-int64_t useriter_condition_unsafe(int64_t val, context* ctx, const script_container* scr);
-
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t useriter_numeric_unsafe(int64_t val, context* ctx, const script_container* scr);
-
 template <typename FROM, typename TO>
 int64_t convert_unsafe(int64_t, context*, const script_container*);
-
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t compute_count_and_mul(int64_t, context*, const script_container*);
 
 
 
@@ -177,15 +158,16 @@ void stack_push_result(context* ctx, const T& value) {
   }
 }
 
-// Read the scope relative to the current operand frame.
-
+// Guard of a `?=` call: when the scope just returned is invalid, replace it with the skipped value
+// (see nullable_guard_mode) and jump past the body and its scope unwind.
 template <typename T, is_valid_t<T> vt>
 int64_t nullable_scope_guard(int64_t arg, context* ctx, const script_container*) {
   const auto [target, mode] = unpack2(arg);
   const auto value = ctx->stack.safe_get<T>();
   if (!std::invoke(vt, value)) {
     ctx->stack.erase();
-    if (mode == 1) ctx->stack.push(false);
+    if (mode == nullable_guard_none) {}
+    else if (mode == 1) ctx->stack.push(false);
     else if (mode == 2) ctx->stack.push(script_float_t(0));
     else if (mode == 3) ctx->stack.push(script_int_t(0));   // an integer block gets an integer zero
     else {
@@ -218,23 +200,28 @@ int64_t invoke_mathfunc(int64_t val, context* ctx, const script_container* scr, 
 // Pop the command name so the effect arguments are on top again.
 std::string_view take_command_name(context* ctx);
 
+// Effects (void functions, on_effect hooks, void iterators) are skipped while ctx->describing is set:
+// describe() cannot see the commands inside the callback of a value-returning iterator.
+
 template <size_t OFF, size_t COUNT, auto f, on_effect_t<decltype(f), scope_t<decltype(f)>> eff, size_t... I>
 int64_t invoke_userfunc(context* ctx, [[maybe_unused]] const script_container* scr, std::index_sequence<I...>) {
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
-    if constexpr (eff == nullptr) {
-      std::invoke(f, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
+    if constexpr (!fn_is_set<eff>) {
+      if (!ctx->describing) std::invoke(f, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
     } else {
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       const auto& t = std::make_tuple(stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
-      std::apply(f, t);
-      std::invoke(eff, ctx->userptr, name, t);
+      if (!ctx->describing) {
+        std::apply(f, t);
+        std::invoke(eff, ctx->userptr, name, t);
+      }
     }
 
     ctx->stack.resize(ctx->stack.size() - COUNT);
     return -int64_t(COUNT);
   } else {
-    if constexpr (eff == nullptr) {
+    if constexpr (!fn_is_set<eff>) {
       const auto ret = std::invoke(f, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
       ctx->stack.resize(ctx->stack.size() - COUNT);
       detail::stack_push_result(ctx, ret);
@@ -242,9 +229,10 @@ int64_t invoke_userfunc(context* ctx, [[maybe_unused]] const script_container* s
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       auto t = std::make_tuple(stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
       const auto ret = std::apply(f, t);
+      // Before the stack changes: element_view arguments in `t` view the slots the result overwrites.
+      if (!ctx->describing) std::invoke(eff, ctx->userptr, name, ret, t);
       ctx->stack.resize(ctx->stack.size() - COUNT);
       detail::stack_push_result(ctx, ret);
-      std::invoke(eff, ctx->userptr, name, ret, t);
     }
 
     return -int64_t(COUNT) + 1;
@@ -255,19 +243,21 @@ template <size_t OFF, size_t COUNT, auto f, typename HT, on_effect_t<decltype(f)
 int64_t invoke_userfunc_scope(context* ctx, [[maybe_unused]] const script_container* scr, HT &scope, std::index_sequence<I...>) {
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
-    if constexpr (eff == nullptr) {
-      std::invoke(f, scope, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
+    if constexpr (!fn_is_set<eff>) {
+      if (!ctx->describing) std::invoke(f, scope, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
     } else {
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       const auto& t = std::make_tuple(scope, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
-      std::apply(f, t);
-      std::invoke(eff, ctx->userptr, name, t);
+      if (!ctx->describing) {
+        std::apply(f, t);
+        std::invoke(eff, ctx->userptr, name, t);
+      }
     }
 
     ctx->stack.resize(ctx->stack.size() - COUNT);
     return -int64_t(COUNT);
   } else {
-    if constexpr (eff == nullptr) {
+    if constexpr (!fn_is_set<eff>) {
       const auto ret = std::invoke(f, scope, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
       ctx->stack.resize(ctx->stack.size() - COUNT);
       detail::stack_push_result(ctx, ret);
@@ -275,9 +265,10 @@ int64_t invoke_userfunc_scope(context* ctx, [[maybe_unused]] const script_contai
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       const auto& t = std::make_tuple(scope, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
       const auto ret = std::apply(f, t);
+      // Before the stack changes: element_view arguments in `t` view the slots the result overwrites.
+      if (!ctx->describing) std::invoke(eff, ctx->userptr, name, ret, t);
       ctx->stack.resize(ctx->stack.size() - COUNT);
       detail::stack_push_result(ctx, ret);
-      std::invoke(eff, ctx->userptr, name, ret, t);
     }
 
     return -int64_t(COUNT) + 1;
@@ -305,19 +296,21 @@ template <size_t OFF, size_t COUNT, auto f, on_effect_t<decltype(f), scope_t<dec
 int64_t invoke_userfunc_unsafe(context* ctx, [[maybe_unused]] const script_container* scr, std::index_sequence<I...>) {
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
-    if constexpr (eff == nullptr) {
-      std::invoke(f, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
+    if constexpr (!fn_is_set<eff>) {
+      if (!ctx->describing) std::invoke(f, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
     } else {
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       auto t = std::make_tuple(stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
-      std::apply(f, t);
-      std::invoke(eff, ctx->userptr, name, t);
+      if (!ctx->describing) {
+        std::apply(f, t);
+        std::invoke(eff, ctx->userptr, name, t);
+      }
     }
 
     ctx->stack.resize(ctx->stack.size() - COUNT);
     return -int64_t(COUNT);
   } else {
-    if constexpr (eff == nullptr) {
+    if constexpr (!fn_is_set<eff>) {
       const auto ret = std::invoke(f, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
       ctx->stack.resize(ctx->stack.size() - COUNT);
       detail::stack_push_result(ctx, ret);
@@ -325,9 +318,10 @@ int64_t invoke_userfunc_unsafe(context* ctx, [[maybe_unused]] const script_conta
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       auto t = std::make_tuple(stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
       const auto ret = std::apply(f, t);
+      // Before the stack changes: element_view arguments in `t` view the slots the result overwrites.
+      if (!ctx->describing) std::invoke(eff, ctx->userptr, name, ret, t);
       ctx->stack.resize(ctx->stack.size() - COUNT);
       detail::stack_push_result(ctx, ret);
-      std::invoke(eff, ctx->userptr, name, ret, t);
     }
 
     return -int64_t(COUNT) + 1;
@@ -338,19 +332,21 @@ template <size_t OFF, size_t COUNT, auto f, typename HT, on_effect_t<decltype(f)
 int64_t invoke_userfunc_scope_unsafe(context* ctx, [[maybe_unused]] const script_container* scr, HT &scope, std::index_sequence<I...>) {
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
-    if constexpr (eff == nullptr) {
-      std::invoke(f, scope, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
+    if constexpr (!fn_is_set<eff>) {
+      if (!ctx->describing) std::invoke(f, scope, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
     } else {
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       const auto& t = std::make_tuple(scope, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
-      std::apply(f, t);
-      std::invoke(eff, ctx->userptr, name, t);
+      if (!ctx->describing) {
+        std::apply(f, t);
+        std::invoke(eff, ctx->userptr, name, t);
+      }
     }
 
     ctx->stack.resize(ctx->stack.size() - COUNT);
     return -int64_t(COUNT);
   } else {
-    if constexpr (eff == nullptr) {
+    if constexpr (!fn_is_set<eff>) {
       const auto ret = std::invoke(f, scope, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
       ctx->stack.resize(ctx->stack.size() - COUNT);
       detail::stack_push_result(ctx, ret);
@@ -358,9 +354,10 @@ int64_t invoke_userfunc_scope_unsafe(context* ctx, [[maybe_unused]] const script
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       auto t = std::make_tuple(scope, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
       const auto ret = std::apply(f, t);
+      // Before the stack changes: element_view arguments in `t` view the slots the result overwrites.
+      if (!ctx->describing) std::invoke(eff, ctx->userptr, name, ret, t);
       ctx->stack.resize(ctx->stack.size() - COUNT);
       detail::stack_push_result(ctx, ret);
-      std::invoke(eff, ctx->userptr, name, ret, t);
     }
 
     return -int64_t(COUNT) + 1;
@@ -385,24 +382,26 @@ template <auto f, on_effect_t<decltype(f), scope_t<decltype(f)>> eff>
 int64_t invoke_userfunc_noargs(context* ctx, [[maybe_unused]] const script_container* scr) {
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
-    if constexpr (eff == nullptr) {
-      std::invoke(f);
+    if constexpr (!fn_is_set<eff>) {
+      if (!ctx->describing) std::invoke(f);
     } else {
       const auto name = take_command_name(ctx);   // the only thing pushed ahead of a no-arg call
-      std::invoke(f);
-      std::invoke(eff, ctx->userptr, name, std::tuple<>{});
+      if (!ctx->describing) {
+        std::invoke(f);
+        std::invoke(eff, ctx->userptr, name, std::tuple<>{});
+      }
     }
 
     return 0;
   } else {
-    if constexpr (eff == nullptr) {
+    if constexpr (!fn_is_set<eff>) {
       const auto ret = std::invoke(f);
       detail::stack_push_result(ctx, ret);
     } else {
       const auto name = take_command_name(ctx);   // remove the name before pushing the result
       const auto ret = std::invoke(f);
       detail::stack_push_result(ctx, ret);
-      std::invoke(eff, ctx->userptr, name, ret, std::tuple<>{});
+      if (!ctx->describing) std::invoke(eff, ctx->userptr, name, ret, std::tuple<>{});
     }
 
     return 1;
@@ -413,24 +412,26 @@ template <auto f, typename HT, on_effect_t<decltype(f), HT> eff>
 int64_t invoke_userfunc_scope_noargs(context* ctx, [[maybe_unused]] const script_container* scr, HT& scope) {
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
-    if constexpr (eff == nullptr) {
-      std::invoke(f, scope);
+    if constexpr (!fn_is_set<eff>) {
+      if (!ctx->describing) std::invoke(f, scope);
     } else {
       const auto name = take_command_name(ctx);   // the only thing pushed ahead of a no-arg call
-      std::invoke(f, scope);
-      std::invoke(eff, ctx->userptr, name, std::make_tuple(scope));
+      if (!ctx->describing) {
+        std::invoke(f, scope);
+        std::invoke(eff, ctx->userptr, name, std::make_tuple(scope));
+      }
     }
 
     return 0;
   } else {
-    if constexpr (eff == nullptr) {
+    if constexpr (!fn_is_set<eff>) {
       const auto ret = std::invoke(f, scope);
       detail::stack_push_result(ctx, ret);
     } else {
       const auto name = take_command_name(ctx);   // remove the name before pushing the result
       const auto ret = std::invoke(f, scope);
       detail::stack_push_result(ctx, ret);
-      std::invoke(eff, ctx->userptr, name, ret, std::make_tuple(scope));
+      if (!ctx->describing) std::invoke(eff, ctx->userptr, name, ret, std::make_tuple(scope));
     }
 
     return 1;
@@ -456,24 +457,26 @@ template <auto f, on_effect_t<decltype(f), scope_t<decltype(f)>> eff>
 int64_t invoke_userfunc_unsafe_noargs(context* ctx, [[maybe_unused]] const script_container* scr) {
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
-    if constexpr (eff == nullptr) {
-      std::invoke(f);
+    if constexpr (!fn_is_set<eff>) {
+      if (!ctx->describing) std::invoke(f);
     } else {
       const auto name = take_command_name(ctx);   // the only thing pushed ahead of a no-arg call
-      std::invoke(f);
-      std::invoke(eff, ctx->userptr, name, std::tuple<>{});
+      if (!ctx->describing) {
+        std::invoke(f);
+        std::invoke(eff, ctx->userptr, name, std::tuple<>{});
+      }
     }
 
     return 0;
   } else {
-    if constexpr (eff == nullptr) {
+    if constexpr (!fn_is_set<eff>) {
       const auto ret = std::invoke(f);
       detail::stack_push_result(ctx, ret);
     } else {
       const auto name = take_command_name(ctx);   // remove the name before pushing the result
       const auto ret = std::invoke(f);
       detail::stack_push_result(ctx, ret);
-      std::invoke(eff, ctx->userptr, name, ret, std::tuple<>{});
+      if (!ctx->describing) std::invoke(eff, ctx->userptr, name, ret, std::tuple<>{});
     }
 
     return 1;
@@ -484,24 +487,26 @@ template <auto f, typename HT, on_effect_t<decltype(f), HT> eff>
 int64_t invoke_userfunc_scope_unsafe_noargs(context* ctx, [[maybe_unused]] const script_container* scr, HT& scope) {
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
-    if constexpr (eff == nullptr) {
-      std::invoke(f, scope);
+    if constexpr (!fn_is_set<eff>) {
+      if (!ctx->describing) std::invoke(f, scope);
     } else {
       const auto name = take_command_name(ctx);   // the only thing pushed ahead of a no-arg call
-      std::invoke(f, scope);
-      std::invoke(eff, ctx->userptr, name, std::make_tuple(scope));
+      if (!ctx->describing) {
+        std::invoke(f, scope);
+        std::invoke(eff, ctx->userptr, name, std::make_tuple(scope));
+      }
     }
 
     return 0;
   } else {
-    if constexpr (eff == nullptr) {
+    if constexpr (!fn_is_set<eff>) {
       const auto ret = std::invoke(f, scope);
       detail::stack_push_result(ctx, ret);
     } else {
       const auto name = take_command_name(ctx);   // remove the name before pushing the result
       const auto ret = std::invoke(f, scope);
       detail::stack_push_result(ctx, ret);
-      std::invoke(eff, ctx->userptr, name, ret, std::make_tuple(scope));
+      if (!ctx->describing) std::invoke(eff, ctx->userptr, name, ret, std::make_tuple(scope));
     }
 
     return 1;
@@ -588,10 +593,17 @@ int64_t useriter(int64_t val, context* ctx, const script_container* scr) {
     } else {
       container_view v(scr, cmd_starts[index], cmd_ends[index]);
       std::get<cur_index>(args_tuple) = [v, ctx](input_type in) -> value_type {
-        ctx->stack.push(in);
-        v.process(ctx);
-        if constexpr (!utils::is_void_v<value_type>) {
-          return ctx->stack.safe_pop<value_type>();
+        // A native iterator may catch a failed callback and carry on: restore the stack.
+        const size_t base = ctx->stack.size();
+        try {
+          ctx->stack.push(in);
+          v.process(ctx);
+          if constexpr (!utils::is_void_v<value_type>) {
+            return ctx->stack.safe_pop<value_type>();
+          }
+        } catch (...) {
+          ctx->stack.resize(base);
+          throw;
         }
       };
     }
@@ -599,7 +611,7 @@ int64_t useriter(int64_t val, context* ctx, const script_container* scr) {
 
   if constexpr (utils::is_void_v<scope_type>) {
     if constexpr (utils::is_void_v<ret_type> || std::is_same_v<ret_type, ignore_value>) {
-      std::apply(f, args_tuple);
+      if (!ctx->describing) std::apply(f, args_tuple);
     } else {
       const auto ret = std::apply(f, args_tuple);
       detail::stack_push_result(ctx, ret);
@@ -610,7 +622,7 @@ int64_t useriter(int64_t val, context* ctx, const script_container* scr) {
     std::get<0>(args_tuple) = c;
 
     if constexpr (utils::is_void_v<ret_type> || std::is_same_v<ret_type, ignore_value>) {
-      std::apply(f, args_tuple);
+      if (!ctx->describing) std::apply(f, args_tuple);
     } else {
       const auto ret = std::apply(f, args_tuple);
       detail::stack_push_result(ctx, ret);
@@ -620,7 +632,7 @@ int64_t useriter(int64_t val, context* ctx, const script_container* scr) {
     if (!std::invoke(vt, c)) scr->error_at(ctx, std::format("Scope handle '{}' is invalid", utils::type_name<scope_type>()));
 
     if constexpr (utils::is_void_v<ret_type> || std::is_same_v<ret_type, ignore_value>) {
-      std::apply(f, std::tuple_cat(std::make_tuple(c), args_tuple));
+      if (!ctx->describing) std::apply(f, std::tuple_cat(std::make_tuple(c), args_tuple));
     } else {
       const auto ret = std::apply(f, std::tuple_cat(std::make_tuple(c), args_tuple));
       detail::stack_push_result(ctx, ret);
@@ -631,130 +643,6 @@ int64_t useriter(int64_t val, context* ctx, const script_container* scr) {
   ctx->current_index = curstart - 1;
   
   return 1;
-}
-
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t useriter_effect(int64_t val, context* ctx, const script_container* scr) {
-  using first_el_t = std::remove_cvref_t<utils::function_argument_type<decltype(f), 0>>;
-  using function_t = std::conditional_t<utils::is_function_v<first_el_t>, first_el_t, std::remove_cvref_t<utils::function_argument_type<decltype(f), 1>>>;
-  using input_scope = utils::function_argument_type<function_t, 0>;
-
-  const size_t curins = ctx->current_index;
-  const size_t jumpins = curins + 1;
-  const size_t start = curins + 2;
-  const size_t end = scr->cmds[jumpins].arg;
-  auto view = container_view(scr, start, end);
-
-  const auto in_f = [&](input_scope s) -> bool {
-    ctx->stack.push(s);
-    view.process(ctx);
-    ctx->stack.erase();
-
-    return true;
-  };
-
-  if constexpr (!std::is_fundamental_v<first_el_t> && !utils::is_function_v<first_el_t>) {
-    first_el_t c = ctx->stack.safe_get<first_el_t>(val + int64_t(ctx->frame_base));
-    if (!std::invoke(vt, c)) scr->error_at(ctx, std::format("Scope handle '{}' is invalid", utils::type_name<first_el_t>()));
-    std::invoke(f, c, in_f);
-  } else {
-    std::invoke(f, in_f);
-  }
-
-  ctx->current_index = curins;
-
-  return 1; // jump next
-}
-
-template <auto f, typename HT, is_valid_t<HT> vt, bool has_count>
-int64_t useriter_condition(int64_t val, context* ctx, const script_container* scr) {
-  using first_el_t = std::remove_cvref_t<utils::function_argument_type<decltype(f), 0>>;
-  using function_t = std::conditional_t<utils::is_function_v<first_el_t>, first_el_t, std::remove_cvref_t<utils::function_argument_type<decltype(f), 1>>>;
-  using input_scope = utils::function_argument_type<function_t, 0>;
-
-  size_t size = 1;
-  if constexpr (has_count) {
-    size = size_t(ctx->stack.safe_pop<script_float_t>());
-  }
-
-  const size_t curins = ctx->current_index;
-  const size_t jumpins = curins + 1;
-  const size_t start = curins + 2;
-  const size_t end = scr->cmds[jumpins].arg;
-  auto view = container_view(scr, start, end);
-
-  script_float_t sum = 0;
-  size_t counter = 0;
-  const auto in_f = [&] (input_scope s) -> bool {
-    ctx->stack.push(s);
-    const size_t cursize = ctx->stack.size();
-
-    view.process(ctx);
-
-    if (cursize+1 == ctx->stack.size()) scr->error_at(ctx, "Error?");
-
-    const bool val = ctx->stack.safe_pop<bool>();
-    ctx->stack.erase();
-    counter += size_t(val);
-
-    // Count-limited condition iterators stop once enough matching items were found.
-    if (counter >= size) return false;
-    return true;
-  };
-
-  if constexpr (!std::is_fundamental_v<first_el_t> && !utils::is_function_v<first_el_t>) {
-    first_el_t c = ctx->stack.safe_get<first_el_t>(val + int64_t(ctx->frame_base));
-    if (!std::invoke(vt, c)) scr->error_at(ctx, std::format("Scope handle '{}' is invalid", utils::type_name<first_el_t>()));
-    std::invoke(f, c, in_f);
-  } else {
-    std::invoke(f, in_f);
-  }
-
-  ctx->current_index = curins;
-  ctx->stack.push(sum);
-
-  return 1; // jump next
-}
-
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t useriter_numeric(int64_t val, context* ctx, const script_container* scr) {
-  using first_el_t = std::remove_cvref_t<utils::function_argument_type<decltype(f), 0>>;
-  using function_t = std::conditional_t<utils::is_function_v<first_el_t>, first_el_t, std::remove_cvref_t<utils::function_argument_type<decltype(f), 1>>>;
-  using input_scope = utils::function_argument_type<function_t, 0>;
-
-  const size_t curins = ctx->current_index;
-  const size_t jumpins = curins + 1;
-  const size_t start = curins + 2;
-  const size_t end = scr->cmds[jumpins].arg;
-  auto view = container_view(scr, start, end);
-
-  script_float_t sum = 0;
-  const auto in_f = [&] (input_scope s) -> bool {
-    ctx->stack.push(s);
-    const size_t cursize = ctx->stack.size();
-
-    view.process(ctx);
-
-    if (cursize+1 == ctx->stack.size()) scr->error_at(ctx, "Error?");
-
-    const script_float_t val = ctx->stack.safe_pop<script_float_t>();
-    sum += val;
-    ctx->stack.erase();
-    return true;
-  };
-
-  if constexpr (!std::is_fundamental_v<first_el_t> && !utils::is_function_v<first_el_t>) {
-    first_el_t c = ctx->stack.safe_get<first_el_t>(val + int64_t(ctx->frame_base));
-    if (!std::invoke(vt, c)) scr->error_at(ctx, std::format("Scope handle '{}' is invalid", utils::type_name<first_el_t>()));
-    std::invoke(f, c, in_f);
-  } else {
-    std::invoke(f, in_f);
-  }
-
-  ctx->current_index = curins;
-  ctx->stack.push(sum);
-
-  return 1; // jump next
 }
 
 template <typename FROM, typename TO>
@@ -842,10 +730,17 @@ int64_t useriter_unsafe(int64_t val, context* ctx, const script_container* scr) 
     } else {
       container_view v(scr, cmd_starts[index], cmd_ends[index]);
       std::get<cur_index>(args_tuple) = [v, ctx](input_type in) -> value_type {
-        ctx->stack.push(in);
-        v.process(ctx);
-        if constexpr (!utils::is_void_v<value_type>) {
-          return ctx->stack.pop<value_type>();
+        // A native iterator may catch a failed callback and carry on: restore the stack.
+        const size_t base = ctx->stack.size();
+        try {
+          ctx->stack.push(in);
+          v.process(ctx);
+          if constexpr (!utils::is_void_v<value_type>) {
+            return ctx->stack.pop<value_type>();
+          }
+        } catch (...) {
+          ctx->stack.resize(base);
+          throw;
         }
       };
     }
@@ -853,7 +748,7 @@ int64_t useriter_unsafe(int64_t val, context* ctx, const script_container* scr) 
 
   if constexpr (utils::is_void_v<scope_type>) {
     if constexpr (utils::is_void_v<ret_type> || std::is_same_v<ret_type, ignore_value>) {
-      std::apply(f, args_tuple);
+      if (!ctx->describing) std::apply(f, args_tuple);
     } else {
       const auto ret = std::apply(f, args_tuple);
       detail::stack_push_result(ctx, ret);
@@ -864,7 +759,7 @@ int64_t useriter_unsafe(int64_t val, context* ctx, const script_container* scr) 
     std::get<0>(args_tuple) = c;
 
     if constexpr (utils::is_void_v<ret_type> || std::is_same_v<ret_type, ignore_value>) {
-      std::apply(f, args_tuple);
+      if (!ctx->describing) std::apply(f, args_tuple);
     } else {
       const auto ret = std::apply(f, args_tuple);
       detail::stack_push_result(ctx, ret);
@@ -874,7 +769,7 @@ int64_t useriter_unsafe(int64_t val, context* ctx, const script_container* scr) 
     if (!std::invoke(vt, c)) scr->error_at(ctx, std::format("Scope handle '{}' is invalid", utils::type_name<scope_type>()));
 
     if constexpr (utils::is_void_v<ret_type> || std::is_same_v<ret_type, ignore_value>) {
-      std::apply(f, std::tuple_cat(std::make_tuple(c), args_tuple));
+      if (!ctx->describing) std::apply(f, std::tuple_cat(std::make_tuple(c), args_tuple));
     } else {
       const auto ret = std::apply(f, std::tuple_cat(std::make_tuple(c), args_tuple));
       detail::stack_push_result(ctx, ret);
@@ -887,151 +782,10 @@ int64_t useriter_unsafe(int64_t val, context* ctx, const script_container* scr) 
   return 1;
 }
 
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t useriter_effect_unsafe(int64_t val, context* ctx, const script_container* scr) {
-  using first_el_t = std::remove_cvref_t<utils::function_argument_type<decltype(f), 0>>;
-  using function_t = std::conditional_t<utils::is_function_v<first_el_t>, first_el_t, std::remove_cvref_t<utils::function_argument_type<decltype(f), 1>>>;
-  using input_scope = utils::function_argument_type<function_t, 0>;
-
-  const size_t curins = ctx->current_index;
-  const size_t jumpins = curins + 1;
-  const size_t start = curins + 2;
-  const size_t end = scr->cmds[jumpins].arg;
-  auto view = container_view(scr, start, end);
-
-  const auto in_f = [&](input_scope s) -> bool {
-    ctx->stack.push(s);
-    view.process(ctx);
-    ctx->stack.erase();
-
-    return true;
-  };
-
-  if constexpr (!std::is_fundamental_v<first_el_t> && !utils::is_function_v<first_el_t>) {
-    first_el_t c = ctx->stack.get<first_el_t>(val + int64_t(ctx->frame_base));
-    if (!std::invoke(vt, c)) scr->error_at(ctx, std::format("Scope handle '{}' is invalid", utils::type_name<first_el_t>()));
-    std::invoke(f, c, in_f);
-  }
-  else {
-    std::invoke(f, in_f);
-  }
-
-  ctx->current_index = curins;
-
-  return 1; // jump next
-}
-
-template <auto f, typename HT, is_valid_t<HT> vt, bool has_count>
-int64_t useriter_condition_unsafe(int64_t val, context* ctx, const script_container* scr) {
-  using first_el_t = std::remove_cvref_t<utils::function_argument_type<decltype(f), 0>>;
-  using function_t = std::conditional_t<utils::is_function_v<first_el_t>, first_el_t, std::remove_cvref_t<utils::function_argument_type<decltype(f), 1>>>;
-  using input_scope = utils::function_argument_type<function_t, 0>;
-
-  size_t size = 1;
-  if constexpr (has_count) {
-    size = size_t(ctx->stack.pop<script_float_t>());
-  }
-
-  const size_t curins = ctx->current_index;
-  const size_t jumpins = curins + 1;
-  const size_t start = curins + 2;
-  const size_t end = scr->cmds[jumpins].arg;
-  auto view = container_view(scr, start, end);
-
-  script_float_t sum = 0;
-  size_t counter = 0;
-  const auto in_f = [&](input_scope s) -> bool {
-    ctx->stack.push(s);
-    const size_t cursize = ctx->stack.size();
-
-    view.process(ctx);
-
-    if (cursize + 1 == ctx->stack.size()) scr->error_at(ctx, "Error?");
-
-    const bool val = ctx->stack.pop<bool>();
-    ctx->stack.erase();
-    counter += size_t(val);
-
-    // Count-limited condition iterators stop once enough matching items were found.
-    if (counter >= size) return false;
-    return true;
-  };
-
-  if constexpr (!std::is_fundamental_v<first_el_t> && !utils::is_function_v<first_el_t>) {
-    first_el_t c = ctx->stack.get<first_el_t>(val + int64_t(ctx->frame_base));
-    if (!std::invoke(vt, c)) scr->error_at(ctx, std::format("Scope handle '{}' is invalid", utils::type_name<first_el_t>()));
-    std::invoke(f, c, in_f);
-  } else {
-    std::invoke(f, in_f);
-  }
-
-  ctx->current_index = curins;
-  ctx->stack.push(sum);
-
-  return 1; // jump next
-}
-
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t useriter_numeric_unsafe(int64_t val, context* ctx, const script_container* scr) {
-  using first_el_t = std::remove_cvref_t<utils::function_argument_type<decltype(f), 0>>;
-  using function_t = std::conditional_t<utils::is_function_v<first_el_t>, first_el_t, std::remove_cvref_t<utils::function_argument_type<decltype(f), 1>>>;
-  using input_scope = utils::function_argument_type<function_t, 0>;
-
-  const size_t curins = ctx->current_index;
-  const size_t jumpins = curins + 1;
-  const size_t start = curins + 2;
-  const size_t end = scr->cmds[jumpins].arg;
-  auto view = container_view(scr, start, end);
-
-  script_float_t sum = 0;
-  const auto in_f = [&](input_scope s) -> bool {
-    ctx->stack.push(s);
-    const size_t cursize = ctx->stack.size();
-
-    view.process(ctx);
-
-    if (cursize + 1 == ctx->stack.size()) scr->error_at(ctx, "Error?");
-
-    const script_float_t val = ctx->stack.pop<script_float_t>();
-    sum += val;
-    ctx->stack.erase();
-    return true;
-  };
-
-  if constexpr (!std::is_fundamental_v<first_el_t> && !utils::is_function_v<first_el_t>) {
-    first_el_t c = ctx->stack.get<first_el_t>(val + int64_t(ctx->frame_base));
-    if (!std::invoke(vt, c)) scr->error_at(ctx, std::format("Scope handle '{}' is invalid", utils::type_name<first_el_t>()));
-    std::invoke(f, c, in_f);
-  } else {
-    std::invoke(f, in_f);
-  }
-
-  ctx->current_index = curins;
-  ctx->stack.push(sum);
-
-  return 1; // jump next
-}
-
 template <typename FROM, typename TO>
 int64_t convert_unsafe(int64_t, context* ctx, const script_container*) {
   auto v = ctx->stack.pop<FROM>();
   ctx->stack.push(TO(v));
-  return 0;
-}
-
-template <auto f, typename HT, is_valid_t<HT> vt>
-int64_t compute_count_and_mul(int64_t arg, context* ctx, const script_container* scr) {
-  size_t count = 0;
-  if constexpr (!utils::is_void_v<HT>) {
-    HT c = ctx->stack.safe_get<HT>(arg);
-    if (!std::invoke(vt, c)) scr->error_at(ctx, std::format("Scope handle '{}' is invalid", utils::type_name<HT>()));
-    count = std::invoke(f, c);
-  } else {
-    count = std::invoke(f);
-  }
-
-  const script_float_t v = ctx->stack.safe_pop<script_float_t>();
-  ctx->stack.push(v * script_float_t(count));
   return 0;
 }
 
