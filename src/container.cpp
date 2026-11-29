@@ -104,11 +104,28 @@ bool script_container::has_batch_region(const size_t index) const noexcept {
   return detail::find_packet_block(packet_blocks.get(), *this, index) != nullptr;
 }
 
-void script_container::process_batch(std::span<context* const> contexts, const batch_order order) const {
-  run_batch(*this, contexts, order, nullptr);
+batch_workspace::batch_workspace() noexcept = default;
+batch_workspace::~batch_workspace() = default;
+batch_workspace::batch_workspace(batch_workspace&& other) noexcept
+  : storage(std::move(other.storage)), capacity(std::exchange(other.capacity, 0)), busy(false) {}
+batch_workspace& batch_workspace::operator=(batch_workspace&& other) noexcept {
+  storage = std::move(other.storage);
+  capacity = std::exchange(other.capacity, 0);
+  return *this;
+}
+size_t batch_workspace::bytes() const noexcept { return capacity * sizeof(detail::packet_column); }
+void batch_workspace::release() noexcept {
+  if (busy) return;   // a running batch still uses it
+  storage.reset();
+  capacity = 0;
 }
 
-void script_container::process_batch(std::span<context* const> contexts, std::span<const batch_input> inputs, const batch_order order) const {
+void script_container::process_batch(std::span<context* const> contexts, const batch_order order, batch_workspace* workspace) const {
+  run_batch(*this, contexts, order, nullptr, workspace);
+}
+
+void script_container::process_batch(std::span<context* const> contexts, std::span<const batch_input> inputs, const batch_order order,
+                                     batch_workspace* workspace) const {
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto& in = inputs[i];
     if (in.slot >= saved.size()) throw std::invalid_argument(std::format("batch input #{} binds saved slot {}, the script has {}", i, in.slot, saved.size()));
@@ -125,10 +142,11 @@ void script_container::process_batch(std::span<context* const> contexts, std::sp
     }
   }
   detail::batch_binding binding{inputs, {}};
-  run_batch(*this, contexts, order, inputs.empty() ? nullptr : &binding);
+  run_batch(*this, contexts, order, inputs.empty() ? nullptr : &binding, workspace);
 }
 
-void script_container::run_batch(const script_container& self, std::span<context* const> contexts, const batch_order order, detail::batch_binding* bound) {
+void script_container::run_batch(const script_container& self, std::span<context* const> contexts, const batch_order order, detail::batch_binding* bound,
+                                 batch_workspace* workspace) {
   const auto& cmds = self.cmds;
   const auto& packet_blocks = self.packet_blocks;
   const auto& packet_sync = self.packet_sync;
@@ -189,6 +207,7 @@ void script_container::run_batch(const script_container& self, std::span<context
     }
   }
 
+  detail::packet_scratch scratch(workspace);
   // Schedule the contexts at the lowest pending program counter.
   auto active = contexts.first(frames.count);
   for (;;) {
@@ -207,7 +226,7 @@ void script_container::run_batch(const script_container& self, std::span<context
     if (ready.none()) break;
     if (ready.count() > 1) {
       if (const auto* block = detail::find_packet_block(packet_blocks.get(), self, next)) {
-        if (detail::run_packet_block(*block, self, active, ready, bound)) continue;
+        if (detail::run_packet_block(*block, self, active, ready, bound, scratch.get(*packet_blocks))) continue;
       }
     }
     // No column work here: each ready lane runs on its own up to the next region start or its end.

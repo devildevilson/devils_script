@@ -355,12 +355,13 @@ TEST_CASE("bound batch inputs behave like values written with set_saved") {
 
 namespace {
 const ds::script_container* inner_script = nullptr;
+ds::batch_workspace* shared_workspace = nullptr;
 // Runs another batch from inside a column fold, on the same thread.
 double nested_batch(double x) {
   std::array<ds::context, 3> rows;
   std::array<ds::context*, 3> ptrs{&rows[0], &rows[1], &rows[2]};
   for (size_t i = 0; i < rows.size(); ++i) rows[i].set_arg(inner_script->find_arg("v"), x + double(i));
-  inner_script->process_batch(ptrs, ds::batch_order::independent);
+  inner_script->process_batch(ptrs, ds::batch_order::independent, shared_workspace);
   return rows[0].get_return<double>() + rows[1].get_return<double>() + rows[2].get_return<double>();
 }
 } // namespace
@@ -376,6 +377,25 @@ TEST_CASE("a fold may run a nested batch on the same thread") {
   const auto outer = sys.parse<double, void>("outer", "nested(ctx:arg:x * 2.0) + ctx:arg:x * ctx:arg:x");
   REQUIRE(outer.has_batch_region(0));
   compare(outer, 9, [&](ds::context& ctx, const size_t r) { ctx.clear(); ctx.set_arg(outer.find_arg("x"), double(r) * 0.5); });
+
+  // The outer and the nested batch are given one workspace: the nested call, finding it in use, runs
+  // with storage of its own.
+  ds::batch_workspace workspace;
+  shared_workspace = &workspace;
+  std::array<ds::context, 9> batch, scalar;
+  std::array<ds::context*, 9> rows;
+  for (size_t r = 0; r < batch.size(); ++r) {
+    batch[r].set_arg(outer.find_arg("x"), double(r) * 0.5);
+    scalar[r].set_arg(outer.find_arg("x"), double(r) * 0.5);
+    rows[r] = &batch[r];
+  }
+  outer.process_batch(rows, ds::batch_order::independent, &workspace);
+  for (size_t r = 0; r < batch.size(); ++r) {
+    outer.process(&scalar[r]);
+    CHECK(batch[r].get_return<double>() == scalar[r].get_return<double>());
+  }
+  CHECK(workspace.bytes() != 0);
+  shared_workspace = nullptr;
   inner_script = nullptr;
 }
 

@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format is based on
 - `batch_input` and `process_batch(contexts, inputs)`: bind saved slots to one value per context or
   one shared value. Column regions read them in place; a context receives them only when it leaves
   column execution.
+- `batch_workspace`: caller-owned column storage passed to `process_batch`; reused, it makes
+  independent batches allocation-free. Without it a call allocates its storage for its own duration
+  (no storage outlives a call).
 - `parse_context::declare_saved<T>(name)`: saved slots that exist before the script runs, readable
   with `ctx:saved:name` (for batch inputs).
 - All builtin numeric functions run as columns, including `exp`, the trigonometric functions,

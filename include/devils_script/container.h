@@ -44,6 +44,7 @@ static_assert(DEVILS_SCRIPT_BATCH_SIZE > 0 && DEVILS_SCRIPT_BATCH_SIZE <= 1024, 
 inline constexpr size_t packet_width = DEVILS_SCRIPT_BATCH_SIZE;
 using packet_mask = std::bitset<packet_width>;
 struct packet_block_plan;
+struct packet_column;
 struct batch_binding;
 struct column_fold;
 // A caller-registered pure operation: its exact scalar thunk and its column fold.
@@ -100,6 +101,29 @@ private:
     else if constexpr (std::is_same_v<T, script_int_t>) return value_kind::integer;
     else return value_kind::predicate;
   }
+};
+
+// Caller-owned column storage for independent batches. Calls that share a workspace allocate nothing
+// once it has grown to the widest column region they run; it keeps that size until release(). A
+// workspace serves one call at a time: a batch nested in a host function that is given the workspace
+// already in use runs with storage of its own.
+class batch_workspace {
+public:
+  batch_workspace() noexcept;
+  ~batch_workspace();
+  batch_workspace(batch_workspace&& other) noexcept;
+  batch_workspace& operator=(batch_workspace&& other) noexcept;
+  batch_workspace(const batch_workspace&) = delete;
+  batch_workspace& operator=(const batch_workspace&) = delete;
+
+  size_t bytes() const noexcept;   // storage held now
+  void release() noexcept;
+
+private:
+  friend class detail_packet_scratch_access;
+  std::unique_ptr<detail::packet_column[]> storage;
+  size_t capacity = 0;
+  bool busy = false;
 };
 
 // Legacy tree view used by older description callers. Prefer `container::describe`.
@@ -185,10 +209,13 @@ struct script_container {
   static constexpr size_t max_independent_batch_size = detail::packet_width;
   // Independent batches require distinct root contexts and are bounded by max_independent_batch_size.
   // On error, earlier rows complete. Discard the failed row and later rows in independent mode.
-  void process_batch(std::span<context* const> contexts, batch_order order = batch_order::ordered) const;
+  // `workspace` (optional) supplies the column storage of independent batches; without it each call
+  // allocates its own while a region runs.
+  void process_batch(std::span<context* const> contexts, batch_order order = batch_order::ordered, batch_workspace* workspace = nullptr) const;
   // The same with saved slots bound to `inputs` (see batch_input). Each slot must be a saved slot of
   // this script, bound once; a `rows` input must cover every context.
-  void process_batch(std::span<context* const> contexts, std::span<const batch_input> inputs, batch_order order = batch_order::independent) const;
+  void process_batch(std::span<context* const> contexts, std::span<const batch_input> inputs, batch_order order = batch_order::independent,
+                     batch_workspace* workspace = nullptr) const;
   // Reports whether a straight-line column region can start at this instruction.
   bool has_batch_region(size_t index) const noexcept;
   void shrink_to_fit();
@@ -214,7 +241,8 @@ private:
   std::vector<uint8_t> packet_sync;
   // `folds` adds the caller's opt-in operations to the builtin fold table.
   void prepare_batch_regions(std::span<const detail::batch_fold_binding> folds = {});
-  static void run_batch(const script_container& self, std::span<context* const> contexts, batch_order order, detail::batch_binding* bound);
+  static void run_batch(const script_container& self, std::span<context* const> contexts, batch_order order, detail::batch_binding* bound,
+                        batch_workspace* workspace);
 };
 
 struct container : public script_container {

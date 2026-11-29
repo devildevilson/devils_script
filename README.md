@@ -386,6 +386,21 @@ read the spans in place; a context receives the values only when it leaves colum
 region writes one of the bound slots, so after the batch a bound slot of a context may still hold an
 older value. The spans are borrowed for the call.
 
+### Allocation-free batches
+
+Column regions need scratch storage for their columns. Without help each independent call allocates
+it while a region runs and frees it on return. Pass a `batch_workspace` to keep it between calls:
+
+```cpp
+devils_script::batch_workspace workspace;   // one per thread or per worker
+for (auto& chunk : chunks) script.process_batch(chunk, inputs, devils_script::batch_order::independent, &workspace);
+```
+
+Once the workspace has grown to the widest region it runs, a batch allocates nothing (checked by
+`devils_script_batch_allocations`). It keeps its size, reported by `bytes()`, until `release()` or its
+destruction. A workspace serves one call at a time; a nested batch that gets the same workspace while
+it is in use runs with storage of its own.
+
 Measured on 64 contexts (Release, `devils_script_batch_bench`, against a `process()` loop): arithmetic
 over arguments 2.8–3.7×, scope functions registered for batching 2.1–2.8× (plain native calls stay
 at 1×), a script with `ctx_save` locals 3.7–4.4×, branches 0.9–1.2×. Binding five saved inputs with

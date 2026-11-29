@@ -330,34 +330,56 @@ template <typename T>
 constexpr batch_input::value_kind input_kind_of = std::is_same_v<T, script_float_t> ? batch_input::value_kind::number :
   std::is_same_v<T, script_int_t> ? batch_input::value_kind::integer : batch_input::value_kind::predicate;
 
-// Per-thread column storage, grown to the largest region run on the thread. A host function called by
-// a fold may run another batch on the same thread; that nested region gets storage of its own.
+}  // namespace devils_script::detail
+
+namespace devils_script {
+// The one place that touches batch_workspace internals.
+class detail_packet_scratch_access {
+public:
+  static bool acquire(batch_workspace& ws) noexcept {
+    if (ws.busy) return false;
+    ws.busy = true;
+    return true;
+  }
+  static void unlock(batch_workspace& ws) noexcept { ws.busy = false; }
+  static detail::packet_column* columns(batch_workspace& ws, const size_t count) {
+    if (ws.capacity < count) {
+      ws.storage.reset(new detail::packet_column[count]);
+      ws.capacity = count;
+    }
+    return ws.storage.get();
+  }
+};
+} // namespace devils_script
+
+namespace devils_script::detail {
+
+// Column storage of one process_batch call, sized for the plan's widest region: the caller's
+// workspace when it is free, otherwise an array allocated when the first region runs and released when
+// the call returns. packet_column is not zeroed: every column is written before it is read.
 class packet_scratch {
 public:
-  explicit packet_scratch(const size_t columns) {
-    if (busy) {
-      local.resize(columns);
-      data = local.data();
-      return;
-    }
-    busy = owner = true;
-    if (shared.size() < columns) shared.resize(columns);
-    data = shared.data();
+  explicit packet_scratch(batch_workspace* workspace) noexcept {
+    if (workspace != nullptr && detail_packet_scratch_access::acquire(*workspace)) this->workspace = workspace;
   }
-  ~packet_scratch() { if (owner) busy = false; }
+  ~packet_scratch() { if (workspace != nullptr) detail_packet_scratch_access::unlock(*workspace); }
   packet_scratch(const packet_scratch&) = delete;
   packet_scratch& operator=(const packet_scratch&) = delete;
-  packet_column* data = nullptr;
+
+  packet_column* get(const packet_block_plan& plan) {
+    if (workspace != nullptr) return detail_packet_scratch_access::columns(*workspace, plan.max_columns);
+    if (!local) local.reset(new packet_column[plan.max_columns]);
+    return local.get();
+  }
 
 private:
-  static inline thread_local std::vector<packet_column> shared;
-  static inline thread_local bool busy = false;
-  std::vector<packet_column> local;
-  bool owner = false;
+  batch_workspace* workspace = nullptr;
+  std::unique_ptr<packet_column[]> local;
 };
 
 inline bool run_packet_block(const packet_block& block, const script_container& script,
-                             const std::span<context* const> contexts, const packet_mask& mask, batch_binding* bound) {
+                             const std::span<context* const> contexts, const packet_mask& mask, batch_binding* bound,
+                             packet_column* const columns) {
   std::array<context*, packet_width> active;
   std::array<uint16_t, packet_width> rows;
   size_t count = 0;
@@ -390,8 +412,6 @@ inline bool run_packet_block(const packet_block& block, const script_container& 
     }
   }
 
-  const packet_scratch scratch(block.columns);
-  auto* const columns = scratch.data;
   std::array<stack_element, packet_width> scopes;
   // Inputs load where the scalar code reads them: a column is reused once its value is dead.
   const auto load = [&](const column_instruction& op) {

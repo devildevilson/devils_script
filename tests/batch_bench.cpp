@@ -1,7 +1,7 @@
 // Standalone benchmark for the batch executor (no test framework).
 //
 // Every scenario runs one script over the same 64 inputs three ways: a plain loop of process(),
-// process_batch(ordered), and process_batch(independent). Independent batches evaluate column regions
+// process_batch(ordered), and process_batch(independent) with a reused batch_workspace. Independent batches evaluate column regions
 // (straight-line typed loads, constants, chance and non-throwing arithmetic) across all inputs at once;
 // everything else runs input by input, so scripts made of native calls or branches should come out
 // level with the loop. Before timing, the batch results are checked against process().
@@ -153,11 +153,12 @@ int main(int argc, char** argv) {
         }
       }
 
+      ds::batch_workspace workspace;
       std::vector<double> t_loop, t_ordered, t_independent, ratio;
       for (int trial = 0; trial < trials; ++trial) {
         t_loop.push_back(time_us([&] { for (auto& ctx : scalar) script.process(&ctx); }, reps));
         t_ordered.push_back(time_us([&] { script.process_batch(rows); }, reps));
-        t_independent.push_back(time_us([&] { script.process_batch(rows, ds::batch_order::independent); }, reps));
+        t_independent.push_back(time_us([&] { script.process_batch(rows, ds::batch_order::independent, &workspace); }, reps));
         ratio.push_back(t_loop.back() / t_independent.back());
       }
       const bool noisy = spread(t_loop) > 1.3 || spread(t_ordered) > 1.3 || spread(t_independent) > 1.3;
@@ -191,10 +192,11 @@ int main(int argc, char** argv) {
         ctxs[i].set_saved(script.find_saved("r"), 1.5);
       }
     };
+    ds::batch_workspace workspace;
     std::vector<double> t_fill, t_bound, ratio;
     for (int trial = 0; trial < trials; ++trial) {
-      t_fill.push_back(time_us([&] { fill(); script.process_batch(rows, ds::batch_order::independent); }, reps));
-      t_bound.push_back(time_us([&] { script.process_batch(rows, inputs); }, reps));
+      t_fill.push_back(time_us([&] { fill(); script.process_batch(rows, ds::batch_order::independent, &workspace); }, reps));
+      t_bound.push_back(time_us([&] { script.process_batch(rows, inputs, ds::batch_order::independent, &workspace); }, reps));
       ratio.push_back(t_fill.back() / t_bound.back());
     }
     std::printf("\nsaved inputs: set_saved + batch %.2f us, batch_input %.2f us, %.2fx\n", median(t_fill), median(t_bound), median(ratio));
