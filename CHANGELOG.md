@@ -4,10 +4,43 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-11-29
 
-Several changes below alter what existing scripts do; they are collected under **Changed**. Rolls of
-`chance` and `random` differ from 1.4.x.
+A major release: several changes below alter what existing scripts do, and they are collected under
+**Changed** — read that section before upgrading. Rolls of `chance` and `random` differ from 1.4.x.
+
+### Upgrading from 1.4
+
+Search your scripts and host code for these patterns; each one is described in **Changed** below.
+
+- [ ] **`condition` on a scope call** — `liege = { condition = ..., ... }`: the condition now runs in
+  the liege's scope, not the caller's. A condition that meant the caller must move out of the block
+  (or use `prev`). If the scope can be missing, write `liege ?= { ... }`: with `=` an invalid handle
+  is a runtime error as soon as the condition uses it.
+- [ ] **Conditions that never ran** — a `condition` on the root block of an effect script or inside
+  an iterator callback body used to be ignored and now guards its block.
+- [ ] **`condition` in an effect block** — it skips only its own child now; effects after it run.
+- [ ] **`switch` bodies** — they run in the enclosing scope: `this`, `prev` and the functions called
+  there no longer refer to the switch value. Use the value expression itself where a body needs it.
+- [ ] **`prev` near `ctx`** — `prev` skips `ctx`, `ctx:list` and `ctx:arg`; `prev` directly inside
+  a top-level `ctx = { ... }` no longer compiles.
+- [ ] **Seeded rolls** — `chance` and `random` give other values for the same seeds. Re-record any
+  expected values in tests or replays, and set `context::random_stream` to a stable per-input key.
+- [ ] **Recursive scripts (stub + re-parse)** — the stub must declare the same `ctx:arg` and
+  `ctx:list` names with the same types as the real script; otherwise `execute` fails with "changed
+  since this script was compiled". Recompile callers whenever a sub-script's signature changes.
+- [ ] **`process()` called from a native function** on the context that is running a script now
+  throws `std::logic_error`. Use `execute`, or a separate `context`.
+- [ ] **Object handles in `==`, `switch`, `is_in`, `remove_from`** — a type with `operator==` is
+  compared with it. Check that it means "same object"; a type that only reaches scripts through
+  `ctx:arg` needs `register_equality<T>()`.
+- [ ] **New compile errors** — a misspelt, unnamed or repeated iterator callback; extra arguments to
+  `value_or`, `EQ`, `NEQ`; `condition` directly in a value callback (`value = { condition = X, ... }`:
+  use `filter` or a nested `{ condition = X, ... }` block); an empty `select`/`random` used as a value;
+  a value-producing `select` without an unconditional last block.
+- [ ] **Streaming parse** — a streamed value script now returns what the whole text returns (the
+  rows are combined), not the value of the last row.
+- [ ] **Version checks** — `DEVILS_SCRIPT_VERSION_MAJOR` and `devils_script_version_major` are 2.
 
 ### Added
 
@@ -15,9 +48,10 @@ Several changes below alter what existing scripts do; they are collected under *
   after another. `batch_order::independent` runs up to `max_independent_batch_size` distinct contexts
   side by side: straight-line regions of typed loads, constants, `chance` and non-throwing arithmetic
   are evaluated as columns across the contexts that reach them together (a rooted script that does
-  not read its root included), everything else runs per context. On an error the earlier contexts complete and the first failing one (in input order) is
-  reported. Arithmetic over arguments runs about 2.2–4.1× faster than a `process()` loop over 64
-  contexts, branches 1.1–1.3×; a script made of native calls runs at the same speed.
+  not read its root included), everything else runs per context. On an error the earlier contexts
+  complete and the first failing one (in input order) is reported. Arithmetic over arguments runs
+  about 2.2–4.1× faster than a `process()` loop over 64 contexts, branches 1.1–1.3×; a script made of
+  native calls runs at the same speed.
 - `DS_BATCH_SIZE` CMake option (default 64, at most 1024; `DEVILS_SCRIPT_BATCH_SIZE`, propagated
   PUBLIC): the width of an independent batch.
 - `context::random_stream`: a caller-chosen key mixed into every roll, so the same script and frame

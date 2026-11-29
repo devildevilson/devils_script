@@ -472,7 +472,6 @@ Three standalone benchmark targets (no test framework):
   baselines, rooted calls, nesting depth, fan-out, and a switch-heavy sub-script.
 - `devils_script_process_bench` — execution/codegen microbenchmarks, hand-simplified equivalents,
   and two runtime-only opcode prototypes. Pass `--disassemble` to print the generated streams.
-  See [PROCESS_OPTIMIZATION.md](PROCESS_OPTIMIZATION.md) for results and limitations.
 - `devils_script_batch_bench` — one script over 64 inputs: a `process()` loop against
   `process_batch` ordered and independent, in safe and unsafe mode, for arithmetic, `chance`,
   branches and native calls. Batch results are checked against `process()` first. `--reps N` sets
