@@ -11,6 +11,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include "devils_script/common.h"
 
 #ifndef DEVILS_SCRIPT_BATCH_SIZE
@@ -43,7 +44,63 @@ static_assert(DEVILS_SCRIPT_BATCH_SIZE > 0 && DEVILS_SCRIPT_BATCH_SIZE <= 1024, 
 inline constexpr size_t packet_width = DEVILS_SCRIPT_BATCH_SIZE;
 using packet_mask = std::bitset<packet_width>;
 struct packet_block_plan;
+struct batch_binding;
+struct column_fold;
+// A caller-registered pure operation: its exact scalar thunk and its column fold.
+struct batch_fold_binding {
+  function_t scalar;
+  const column_fold* fold;
+};
 }
+
+// A saved slot bound for a whole independent batch: one value per context (`values[i]` for
+// `contexts[i]`) or one value shared by all of them. The batch behaves as if each context had the value
+// written with set_saved before it ran. Column regions read the values in place; a context gets them
+// written only when it leaves column execution or a region writes one of the bound slots, so after the
+// batch a bound slot of a context may still hold its previous value. The spans are borrowed for the call.
+struct batch_input {
+  enum class value_kind : uint8_t { number, integer, predicate };
+  size_t slot = 0;
+  value_kind kind = value_kind::number;
+  const void* values = nullptr;   // nullptr: `shared` for every context
+  size_t count = 0;
+  union { script_float_t number; script_int_t integer; bool predicate; } shared{};
+
+  template <typename T> requires(std::is_same_v<T, script_float_t> || std::is_same_v<T, script_int_t> || std::is_same_v<T, bool>)
+  static batch_input rows(const size_t slot, const std::span<const T> values) noexcept {
+    batch_input in;
+    in.slot = slot;
+    in.kind = kind_of<T>();
+    in.values = values.data();
+    in.count = values.size();
+    return in;
+  }
+  template <typename T> requires(std::is_same_v<T, script_float_t> || std::is_same_v<T, script_int_t> || std::is_same_v<T, bool>)
+  static batch_input common(const size_t slot, const T value) noexcept {
+    batch_input in;
+    in.slot = slot;
+    in.kind = kind_of<T>();
+    if constexpr (std::is_same_v<T, script_float_t>) in.shared.number = value;
+    else if constexpr (std::is_same_v<T, script_int_t>) in.shared.integer = value;
+    else in.shared.predicate = value;
+    return in;
+  }
+  template <typename T>
+  T value(const size_t row) const noexcept {
+    if (values != nullptr) return static_cast<const T*>(values)[row];
+    if constexpr (std::is_same_v<T, script_float_t>) return shared.number;
+    else if constexpr (std::is_same_v<T, script_int_t>) return shared.integer;
+    else return shared.predicate;
+  }
+
+private:
+  template <typename T>
+  static constexpr value_kind kind_of() noexcept {
+    if constexpr (std::is_same_v<T, script_float_t>) return value_kind::number;
+    else if constexpr (std::is_same_v<T, script_int_t>) return value_kind::integer;
+    else return value_kind::predicate;
+  }
+};
 
 // Legacy tree view used by older description callers. Prefer `container::describe`.
 struct node_view {
@@ -129,6 +186,9 @@ struct script_container {
   // Independent batches require distinct root contexts and are bounded by max_independent_batch_size.
   // On error, earlier rows complete. Discard the failed row and later rows in independent mode.
   void process_batch(std::span<context* const> contexts, batch_order order = batch_order::ordered) const;
+  // The same with saved slots bound to `inputs` (see batch_input). Each slot must be a saved slot of
+  // this script, bound once; a `rows` input must cover every context.
+  void process_batch(std::span<context* const> contexts, std::span<const batch_input> inputs, batch_order order = batch_order::independent) const;
   // Reports whether a straight-line column region can start at this instruction.
   bool has_batch_region(size_t index) const noexcept;
   void shrink_to_fit();
@@ -152,7 +212,9 @@ private:
   // 1 where grouping lanes pays off: the start of a column region. Between such points an independent
   // batch runs each lane on its own instead of rescheduling after every command.
   std::vector<uint8_t> packet_sync;
-  void prepare_batch_regions();
+  // `folds` adds the caller's opt-in operations to the builtin fold table.
+  void prepare_batch_regions(std::span<const detail::batch_fold_binding> folds = {});
+  static void run_batch(const script_container& self, std::span<context* const> contexts, batch_order order, detail::batch_binding* bound);
 };
 
 struct container : public script_container {

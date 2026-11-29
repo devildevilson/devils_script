@@ -1850,7 +1850,7 @@ std::tuple<tavl::event, tavl::error> system::parse_streamed_row(tavl::parser& p,
 
     finalize_resource_usage(ctx, c);
     optimize_commands(ctx, c);
-    c.prepare_batch_regions();
+    c.prepare_batch_regions(batch_folds);
   } catch (const std::exception& ex) {
     checkpoint.restore(c, ctx);
     ctx.rpn_ctx.clear();

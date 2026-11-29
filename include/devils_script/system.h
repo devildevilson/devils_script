@@ -19,6 +19,7 @@
 #include "devils_script/container.h"
 #include "devils_script/basic_functions.h"
 #include "devils_script/template_functions.h"
+#include "devils_script/detail/column_fold.h"
 #include "devils_script/prng.h"
 #include "devils_script/script_ast.h"
 #include "tavl/parser.h"
@@ -190,6 +191,14 @@ public:
     size_t max_stack_limit;
     size_t max_saved_limit;
     int64_t conversion_cost;
+
+    // Saved slots that exist before the script runs, such as values bound with batch_input. The script
+    // reads them with `ctx:saved:name`; init() adds them to the container.
+    struct saved_declaration { std::string name; std::string_view type; };
+    std::vector<saved_declaration> declared_saved;
+    template <typename T>
+      requires(valid_stack_el_type_v<T>)
+    void declare_saved(std::string name) { declared_saved.push_back({std::move(name), scope_type_name<final_stack_el_t<T>>()}); }
 
     std::vector<std::string_view> function_names;
     std::vector<int64_t> scope_stack;
@@ -564,6 +573,30 @@ public:
     requires(valid_function_type<decltype(f)> && valid_stack_type_v<HT>)
   void register_operator(std::string name, const operator_props& properties, custom_init_fn_t init_f = nullptr);
 
+  // Batch opt-in: registers like register_function/register_operator, and independent batches may
+  // run the call as a column over many contexts at once. `f` takes up to 6 number, integer or bool
+  // operands, optionally after a scope handle (a scope function or a member function), and returns
+  // a number, integer or bool; the signature is checked at compile time. The caller promises that the
+  // result depends only on the operands and the scope's data, and that the call changes nothing a
+  // later call or script can observe (see README, "Processing a batch"). `f` may throw: a row that
+  // fails reruns on the scalar path and reports the error as process() does.
+  // The opt-in belongs to `f`: every call of `f` this system compiles, under any name, may batch.
+  template <auto f>
+    requires(valid_function_type<decltype(f)>)
+  void register_batch_function(std::string name, std::vector<std::string> func_args_names = {});
+
+  template <auto f, typename HT, is_valid_t<HT> vf = &is_valid<HT>>
+    requires(valid_function_type<decltype(f)> && valid_stack_type_v<HT>)
+  void register_batch_function(std::string name, std::vector<std::string> func_args_names = {});
+
+  template <auto f>
+    requires(valid_function_type<decltype(f)>)
+  void register_batch_operator(std::string name, const std::string_view& properties_as);
+
+  template <auto f>
+    requires(valid_function_type<decltype(f)>)
+  void register_batch_operator(std::string name, const operator_props& properties);
+
   template <auto f>
     requires(utils::is_function_v<decltype(f)>)
   void register_function_iter(std::string name, std::vector<std::string> func_args_names, custom_init_fn_t init_f = nullptr);
@@ -671,6 +704,10 @@ private:
   std::unordered_map<std::string, std::vector<conversion_data>> implicit_conversions;
   std::unordered_map<std::string, std::function<std::optional<int64_t>(std::string_view)>> enums;
   script_resolver_t script_resolver;
+  // Thunks of register_batch_* operations; read by the batch planner of every compile.
+  std::vector<detail::batch_fold_binding> batch_folds;
+  template <auto f, typename HT, is_valid_t<HT> vf>
+  void add_batch_fold();
   // Tag registrations made by the built-in initialization routines.
   bool registering_builtins = false;
 };

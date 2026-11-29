@@ -86,9 +86,13 @@ void script_container::process(context* ctx) const {
   }
 }
 
-void script_container::prepare_batch_regions() {
+void script_container::prepare_batch_regions(const std::span<const detail::batch_fold_binding> registered) {
   std::vector<const detail::column_fold*> folds(cmds.size());
-  for (size_t i = 0; i < cmds.size(); ++i) folds[i] = detail::find_column_fold(cmds[i].fp);
+  for (size_t i = 0; i < cmds.size(); ++i) {
+    const auto fp = cmds[i].fp;
+    const auto it = std::find_if(registered.begin(), registered.end(), [fp](const auto& b) { return b.scalar == fp; });
+    folds[i] = it != registered.end() ? it->fold : detail::find_column_fold(fp);
+  }
   auto blocks = detail::prepare_packet_blocks(*this, folds);
   std::vector<uint8_t> sync(cmds.size(), 0);
   if (blocks) for (const auto& block : blocks->blocks) sync[block.begin] = 1;
@@ -101,15 +105,45 @@ bool script_container::has_batch_region(const size_t index) const noexcept {
 }
 
 void script_container::process_batch(std::span<context* const> contexts, const batch_order order) const {
+  run_batch(*this, contexts, order, nullptr);
+}
+
+void script_container::process_batch(std::span<context* const> contexts, std::span<const batch_input> inputs, const batch_order order) const {
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto& in = inputs[i];
+    if (in.slot >= saved.size()) throw std::invalid_argument(std::format("batch input #{} binds saved slot {}, the script has {}", i, in.slot, saved.size()));
+    if (in.values != nullptr && in.count < contexts.size())
+      throw std::invalid_argument(std::format("batch input #{} has {} values for {} contexts", i, in.count, contexts.size()));
+    for (size_t j = 0; j < i; ++j) {
+      if (inputs[j].slot == in.slot) throw std::invalid_argument(std::format("saved slot {} is bound twice", in.slot));
+    }
+  }
+  for (const auto* ctx : contexts) {
+    for (const auto& in : inputs) {
+      if (ctx != nullptr && (ctx->saved_base >= ctx->saved_stack.size() || in.slot >= ctx->saved_stack.size() - ctx->saved_base))
+        throw std::invalid_argument(std::format("saved slot {} is outside a context's saved stack", in.slot));
+    }
+  }
+  detail::batch_binding binding{inputs, {}};
+  run_batch(*this, contexts, order, inputs.empty() ? nullptr : &binding);
+}
+
+void script_container::run_batch(const script_container& self, std::span<context* const> contexts, const batch_order order, detail::batch_binding* bound) {
+  const auto& cmds = self.cmds;
+  const auto& packet_blocks = self.packet_blocks;
+  const auto& packet_sync = self.packet_sync;
+  const auto* const this_script = &self;
+  const auto run_one = [&](context* ctx, const size_t row) {
+    if (bound != nullptr) bound->write(ctx, row);
+    self.process(ctx);
+  };
   for (const auto* ctx : contexts) {
     if (ctx == nullptr || ctx->current_script != nullptr) {
       throw std::invalid_argument("process_batch requires non-null, inactive root contexts");
     }
   }
   if (order == batch_order::ordered || contexts.size() <= 1) {
-    for (auto* ctx : contexts) {
-      process(ctx);
-    }
+    for (size_t row = 0; row < contexts.size(); ++row) run_one(contexts[row], row);
     return;
   }
   if (contexts.size() > max_independent_batch_size) {
@@ -121,15 +155,15 @@ void script_container::process_batch(std::span<context* const> contexts, const b
     size_t marked = 0;
     bool duplicate = false;
     for (; marked < contexts.size(); ++marked) {
-      if (contexts[marked]->current_script == this) { duplicate = true; break; }
-      contexts[marked]->current_script = this;
+      if (contexts[marked]->current_script == this_script) { duplicate = true; break; }
+      contexts[marked]->current_script = this_script;
     }
     for (size_t i = 0; i < marked; ++i) contexts[i]->current_script = nullptr;
     if (duplicate) throw std::invalid_argument("independent batch requires a distinct context for every row");
   }
   // Without a column region nothing is grouped, so this is the ordered loop (same error semantics).
   if (!packet_blocks) {
-    for (auto* ctx : contexts) process(ctx);
+    for (size_t row = 0; row < contexts.size(); ++row) run_one(contexts[row], row);
     return;
   }
 
@@ -146,8 +180,8 @@ void script_container::process_batch(std::span<context* const> contexts, const b
   std::exception_ptr failure;
   for (auto* ctx : contexts) {
     try {
-      prepare_execution(*this, ctx);
-      ctx->current_script = this;
+      prepare_execution(self, ctx);
+      ctx->current_script = this_script;
       ++frames.count;
     } catch (...) {
       failure = std::current_exception();
@@ -172,19 +206,20 @@ void script_container::process_batch(std::span<context* const> contexts, const b
     }
     if (ready.none()) break;
     if (ready.count() > 1) {
-      if (const auto* block = detail::find_packet_block(packet_blocks.get(), *this, next)) {
-        if (detail::run_packet_block(*block, *this, active, ready)) continue;
+      if (const auto* block = detail::find_packet_block(packet_blocks.get(), self, next)) {
+        if (detail::run_packet_block(*block, self, active, ready, bound)) continue;
       }
     }
     // No column work here: each ready lane runs on its own up to the next region start or its end.
-    const auto is_sync = [this](const size_t pc) { return pc < packet_sync.size() && packet_sync[pc] != 0; };
+    const auto is_sync = [&packet_sync](const size_t pc) { return pc < packet_sync.size() && packet_sync[pc] != 0; };
     const auto& cmd = cmds[next];
     for (size_t lane = 0; lane < active.size(); ++lane) {
       if (!ready.test(lane)) continue;
       try {
         auto* ctx = active[lane];
-        execute_command(cmd, ctx, this);
-        while (ctx->current_index < cmds.size() && !is_sync(ctx->current_index)) execute_command(cmds[ctx->current_index], ctx, this);
+        if (bound != nullptr) bound->materialize(ctx, lane);
+        execute_command(cmd, ctx, this_script);
+        while (ctx->current_index < cmds.size() && !is_sync(ctx->current_index)) execute_command(cmds[ctx->current_index], ctx, this_script);
       } catch (...) {
         // Finish lower-index rows before reporting the first input-order error.
         failure = std::current_exception();

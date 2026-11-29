@@ -7,6 +7,7 @@
 #include "devils_script/system.h"
 
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <functional>
 #include <limits>
@@ -27,6 +28,9 @@ void check(const bool ok, const std::string& what) {
 
 int32_t counted() { return 3; }
 float halff() { return 0.5f; }
+// Caller math opted into batching, declared with the host's own widths.
+float narrow_lerp(float a, float b, float t) noexcept { return a + (b - a) * t; }
+int32_t narrow_add(int32_t a, int32_t b) noexcept { return int32_t(uint32_t(a) + uint32_t(b) + 1u); }
 
 struct bag { int values[3]; };
 bag the_bag{ { 2, 3, 4 } };
@@ -173,6 +177,32 @@ int main() {
   second.set_arg(narrow_block.find_arg("k"), 3);
   process_rows(narrow_block);
   check(first.get_return<int32_t>() == -1 && second.get_return<int32_t>() == 7, "batch region retains 32-bit intermediates");
+
+  ds::system host;
+  host.init_basic_functions();
+  host.register_batch_function<&narrow_lerp>("lerp");
+  host.register_batch_operator<&narrow_add>("+", {11, ds::system::command_data::math_ftype::binary, ds::system::command_data::associativity::left});
+  const auto host_float = host.parse<float, void>("batch lerp", "lerp(ctx:arg:a, ctx:arg:b, ctx:arg:t)");
+  const auto host_int = host.parse<int32_t, void>("batch add", "ctx:arg:i + ctx:arg:j");
+  check(host_float.has_batch_region(0) && host_int.has_batch_region(0), "caller batch math forms 32-bit regions");
+  first.set_arg(host_float.find_arg("a"), 1.0f);
+  first.set_arg(host_float.find_arg("b"), 3.0f);
+  first.set_arg(host_float.find_arg("t"), 0.1f);
+  second.set_arg(host_float.find_arg("a"), -0.0f);
+  second.set_arg(host_float.find_arg("b"), std::numeric_limits<float>::max());
+  second.set_arg(host_float.find_arg("t"), 2.0f);
+  process_rows(host_float);
+  for (auto* row : rows) {
+    const auto actual = row->get_return<float>();
+    host_float.process(row);
+    check(std::bit_cast<uint32_t>(row->get_return<float>()) == std::bit_cast<uint32_t>(actual), "caller batch float matches the scalar VM bit for bit");
+  }
+  first.set_arg(host_int.find_arg("i"), std::numeric_limits<int32_t>::max());
+  first.set_arg(host_int.find_arg("j"), 0);
+  second.set_arg(host_int.find_arg("i"), 2);
+  second.set_arg(host_int.find_arg("j"), 3);
+  process_rows(host_int);
+  check(first.get_return<int32_t>() == min32 && second.get_return<int32_t>() == 6, "caller batch integer wraps at 32 bits");
 
   if (failures != 0) {
     std::printf("%d check(s) failed\n", failures);

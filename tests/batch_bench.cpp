@@ -16,6 +16,7 @@
 #include "devils_script/system.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +36,9 @@ struct row_ref {
 double get_a(row_ref s) { return s.r->a; }
 double get_b(row_ref s) { return s.r->b; }
 int64_t get_k(row_ref s) { return s.r->k; }
+// The same getters as distinct functions: a batch opt-in covers every name of its C++ function.
+double batch_a(row_ref s) { return s.r->a; }
+double batch_b(row_ref s) { return s.r->b; }
 
 struct scenario {
   const char* name;
@@ -43,7 +47,8 @@ struct scenario {
   bool scoped;   // rooted at row_ref for the native functions; otherwise no root
 };
 
-// Each scenario reads `ctx:arg:x/y/n`, the native scope functions `a`, `b`, `k`, or both.
+// Each scenario reads `ctx:arg:x/y/n`, the native scope functions `a`, `b`, `k`, or both. `pa`, `pb`
+// are getters registered with register_batch_function.
 constexpr scenario scenarios[] = {
   { "arithmetic on arguments", "ctx:arg:x * 2.0 + ctx:arg:y / 3.0 - ctx:arg:x * ctx:arg:y + 1.5", false, false },
   { "arithmetic, rooted", "ctx:arg:x * 2.0 + ctx:arg:y / 3.0 - ctx:arg:x * ctx:arg:y + 1.5", false, true },
@@ -54,6 +59,11 @@ constexpr scenario scenarios[] = {
   { "native calls", "a * 2.0 + b / 3.0 - a * b", false, true },
   { "native integer calls", "k * 3 + k * k - 7", true, true },
   { "native calls and arithmetic", "a + ctx:arg:x * 2.0 + ctx:arg:y * ctx:arg:x - 1.0", false, true },
+  { "batch scope functions", "pa * 2.0 + pb / 3.0 - pa * pb", false, true },
+  { "batch scope and arithmetic", "pa + ctx:arg:x * 2.0 + ctx:arg:y * ctx:arg:x - 1.0", false, true },
+  { "locals (ctx_save)", "{\n ctx_save = { d = ctx:arg:x - 0.5, e = ctx:arg:y * 0.25 }\n"
+    " ctx_save = { l = sqrt(ctx:saved:d * ctx:saved:d + ctx:saved:e * ctx:saved:e) }\n"
+    " max(ctx:saved:l - 1.0, ctx:saved:d) * min(ctx:saved:e, 2.0)\n}", false, false },
 };
 
 ds::container compile(ds::system& sys, const scenario& sc) {
@@ -111,6 +121,8 @@ int main(int argc, char** argv) {
     sys.register_function<&get_a>("a");
     sys.register_function<&get_b>("b");
     sys.register_function<&get_k>("k");
+    sys.register_batch_function<&batch_a>("pa");
+    sys.register_batch_function<&batch_b>("pb");
 
     for (const auto& sc : scenarios) {
       const ds::container script = compile(sys, sc);
@@ -152,6 +164,40 @@ int main(int argc, char** argv) {
       std::printf("%-7s %-28s %7zu %10.2f %10.2f %12.2f %7.2fx%s\n", safe ? "safe" : "unsafe", sc.name, region_count(script),
                   median(t_loop), median(t_ordered), median(t_independent), median(ratio), noisy ? "  noisy" : "");
     }
+  }
+
+  // Saved inputs: writing them into every context, against binding them with batch_input.
+  {
+    ds::system sys;
+    sys.init_basic_functions();
+    sys.init_math();
+    ds::system::parse_context parse;
+    for (const auto* name : {"px", "py", "qx", "qy", "r"}) parse.declare_saved<double>(name);
+    ds::container script;
+    sys.compile_text<double, void>("inputs", "{\n ctx_save = { d = ctx:saved:px - ctx:saved:qx, e = ctx:saved:py - ctx:saved:qy }\n"
+      " sqrt(ctx:saved:d * ctx:saved:d + ctx:saved:e * ctx:saved:e) - ctx:saved:r\n}", parse, script);
+    const std::array<const char*, 5> names{"px", "py", "qx", "qy", "r"};
+    std::vector<std::vector<double>> columns(names.size(), std::vector<double>(count));
+    for (size_t k = 0; k < names.size(); ++k) for (size_t i = 0; i < count; ++i) columns[k][i] = double(i) * 0.25 + double(k);
+    std::vector<ds::batch_input> inputs;
+    for (size_t k = 0; k + 1 < names.size(); ++k) inputs.push_back(ds::batch_input::rows<double>(script.find_saved(names[k]), columns[k]));
+    inputs.push_back(ds::batch_input::common<double>(script.find_saved("r"), 1.5));
+    std::vector<ds::context> ctxs(count);
+    std::vector<ds::context*> rows(count);
+    for (size_t i = 0; i < count; ++i) rows[i] = &ctxs[i];
+    const auto fill = [&] {
+      for (size_t i = 0; i < count; ++i) {
+        for (size_t k = 0; k + 1 < names.size(); ++k) ctxs[i].set_saved(script.find_saved(names[k]), columns[k][i]);
+        ctxs[i].set_saved(script.find_saved("r"), 1.5);
+      }
+    };
+    std::vector<double> t_fill, t_bound, ratio;
+    for (int trial = 0; trial < trials; ++trial) {
+      t_fill.push_back(time_us([&] { fill(); script.process_batch(rows, ds::batch_order::independent); }, reps));
+      t_bound.push_back(time_us([&] { script.process_batch(rows, inputs); }, reps));
+      ratio.push_back(t_fill.back() / t_bound.back());
+    }
+    std::printf("\nsaved inputs: set_saved + batch %.2f us, batch_input %.2f us, %.2fx\n", median(t_fill), median(t_bound), median(ratio));
   }
   return mismatches == 0 ? 0 : 1;
 }

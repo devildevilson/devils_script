@@ -320,22 +320,76 @@ for native calls or diagnostics that share observable state between inputs.
 `script.process_batch(contexts, devils_script::batch_order::independent)` runs contexts side by side
 where that pays off. Supply up to `script_container::max_independent_batch_size` distinct contexts
 with independent state, including the state used by their callbacks. After resolving overloads and
-optimizing the bytecode, the compiler finds straight-line regions made of typed loads, constants,
-`chance` and nonthrowing arithmetic. Contexts that reach the start of such a region together run it
-as columns: the executor validates their inputs, keeps intermediate results in typed columns until
-the region ends and writes the live values back. A rooted script whose region does not read the root
-takes the root's push and erase into the region as well, so it batches like an unrooted one. Between
-regions each context runs on its own up to the next region start, so native calls, control flow and
-fallible operations cost what they cost in `process()`; branches execute only for contexts that take
-them. A script without such a region is
-simply run context by context. Malformed inputs get the normal VM diagnostics. List callbacks and
-`execute` frames use their existing handlers. Both modes use the same compiled container as
-`process()`.
+optimizing the bytecode, the compiler finds straight-line regions made of typed loads of `ctx:arg`
+and `ctx:saved`, constants, `chance`, builtin math, host functions registered for batching (below)
+and `ctx_save` of their results. Contexts that reach the start of such a region together run it as
+columns: intermediate values and saved locals stay in typed columns until the region ends, then the
+saved slots, the live stack values or the return value are written back. A region is bounded by the
+values alive at once (32 columns), not by its length, so a whole shape script with a dozen locals is
+usually one region. A rooted script takes the root's push and erase into the region; scope functions
+read the root in place. Between regions each context runs on its own up to the next region start, so
+native calls, control flow and lists cost what they cost in `process()`; branches execute only for
+contexts that take them. A script without such a region is simply run context by context. Both modes
+use the same compiled container as `process()`, and `script_container::has_batch_region(pc)` tells
+whether a region starts at a command.
 
-Measured on 64 contexts (Release, `devils_script_batch_bench`): arithmetic over arguments runs
-about 2.2–4.1× faster than a `process()` loop, branches 1.1–1.3×, and a script made of native calls
-at the same speed. `script_container::has_batch_region(pc)` tells whether a region starts at a
-command.
+A region publishes nothing until all of it has succeeded. When an input is malformed, a scope handle
+is invalid or a host function throws for some context, the region steps back and those contexts run
+the same commands on the scalar path, which reports the error exactly as `process()` does.
+
+### Host functions in columns
+
+Builtin math is matched by its exact handler, so an operator or function the host registers, even
+one replacing a builtin, stays on the scalar path until the host opts it in:
+
+```cpp
+sys.register_batch_operator<&det_add>("+", sum_props);   // or register_batch_operator(name, "like")
+sys.register_batch_function<&det_sin>("sin");
+sys.register_batch_function<&get<&shape_input::x>>("x"); // a scope function: reads its scope's data
+```
+
+The signature is checked at compile time: up to six operands that are numbers, integers or bools,
+optionally after a scope handle (a scope function or a member function), and a number, integer or
+bool result. Everything else is the host's promise, because a column calls the function for many
+contexts in a row, possibly twice for a context that falls back to the scalar path, and never in the
+order a `process()` loop would. Register a function for batching when:
+
+- **its result depends only on its operands and on data reached through its scope handle**, and that
+  data does not change during the batch;
+- **it changes nothing observable**: no counters, logs, caches visible to scripts, random draws or
+  writes through the scope; a call that runs twice or out of order must not matter;
+- **it can throw, but deterministically**: the same operands throw the same error, so the scalar
+  rerun reports it (`clamp` with reversed bounds, integer `%` by zero). Cheap checks are fine; the
+  exception path is the slow path;
+- **it is reentrant**: it may run another batch, but it must not touch the contexts of this one.
+
+The opt-in belongs to the C++ function: every call of it this system compiles may run as a column,
+under any name. Column and scalar results are bit-identical except for NaN: either path returns a
+NaN, but which operand's NaN an operation propagates is unspecified.
+
+### Batch inputs
+
+Writing the same inputs into every context costs about as much as running a short script. Bind them
+instead: `process_batch(contexts, inputs)` takes `batch_input`s that give a saved slot either one
+value per context or one value for all of them:
+
+```cpp
+const std::array inputs{
+  devils_script::batch_input::rows<double>(script.find_saved("x"), xs),     // xs[i] for contexts[i]
+  devils_script::batch_input::common<double>(script.find_saved("radius"), r),
+};
+script.process_batch(rows, inputs);   // independent by default
+```
+
+The batch behaves as if each context had the values written with `set_saved` first. Column regions
+read the spans in place; a context receives the values only when it leaves column execution or a
+region writes one of the bound slots, so after the batch a bound slot of a context may still hold an
+older value. The spans are borrowed for the call.
+
+Measured on 64 contexts (Release, `devils_script_batch_bench`, against a `process()` loop): arithmetic
+over arguments 2.8–3.7×, scope functions registered for batching 2.1–2.8× (plain native calls stay
+at 1×), a script with `ctx_save` locals 3.7–4.4×, branches 0.9–1.2×. Binding five saved inputs with
+`batch_input` instead of writing them with `set_saved` makes the whole call 2.7× faster.
 
 On a script error, the operation completes earlier inputs and reports the exception from the first
 failing input in the supplied order. In independent mode later contexts may already have made
@@ -349,7 +403,9 @@ generator (devils_engine, GN09 playground): a capsule, a yawed box and a tilted 
 script turns a sample point and the shape's parameters into a signed distance, and the generator
 evaluates it over large grids of points with `process_batch(independent)`. The point and the
 parameters are one record whose fields are registered as functions of the scope through one getter
-template, so a script names them bare; intermediate values go through `ctx_save` / `ctx:saved:`:
+template, so a script names them bare; intermediate values go through `ctx_save` / `ctx:saved:`.
+The getters only read the record, so they are registered for batching and each shape compiles to a
+single column region:
 
 ```cpp
 struct shape_input { double x, y, z, a_x, a_y, a_z, b_x, b_y, b_z, radius; /* ... */ };
@@ -358,8 +414,8 @@ struct shape_ref { const shape_input* in; bool valid() const { return in != null
 template <double shape_input::*field>
 double get(shape_ref s) { return s.in->*field; }
 
-sys.register_function<&get<&shape_input::x>>("x");
-sys.register_function<&get<&shape_input::radius>>("radius");
+sys.register_batch_function<&get<&shape_input::x>>("x");
+sys.register_batch_function<&get<&shape_input::radius>>("radius");
 // ... one line per field
 ```
 
@@ -474,7 +530,8 @@ Three standalone benchmark targets (no test framework):
   and two runtime-only opcode prototypes. Pass `--disassemble` to print the generated streams.
 - `devils_script_batch_bench` — one script over 64 inputs: a `process()` loop against
   `process_batch` ordered and independent, in safe and unsafe mode, for arithmetic, `chance`,
-  branches and native calls. Batch results are checked against `process()` first. `--reps N` sets
+  branches, native calls, batch-registered scope functions and `ctx_save` locals, then `set_saved`
+  against `batch_input`. Batch results are checked against `process()` first. `--reps N` sets
   the runs per trial.
 
 ```sh
@@ -489,14 +546,20 @@ cmake --build build-release --target devils_script_benchs devils_script_execute_
 
 | scenario | `process()` loop | independent batch | speedup |
 | --- | ---: | ---: | ---: |
-| arithmetic on arguments | 4.64 | 1.28 | 3.63× |
-| the same, rooted script | 5.56 | 1.36 | 4.08× |
-| integer arithmetic | 3.21 | 1.20 | 2.69× |
-| `chance` and arithmetic | 3.19 | 1.36 | 2.34× |
-| branch (`value_or`) | 2.64 | 2.03 | 1.30× |
-| `select` with `chance` | 3.08 | 2.59 | 1.18× |
-| native calls | 4.23 | 4.26 | 0.99× |
-| native calls and arithmetic | 4.97 | 4.04 | 1.22× |
+| arithmetic on arguments | 4.67 | 1.35 | 3.48× |
+| the same, rooted script | 5.54 | 1.49 | 3.72× |
+| integer arithmetic | 3.12 | 1.10 | 2.84× |
+| `chance` and arithmetic | 3.39 | 1.40 | 2.38× |
+| branch (`value_or`) | 2.66 | 2.28 | 1.16× |
+| `select` with `chance` | 3.10 | 2.86 | 1.07× |
+| native calls | 4.56 | 4.60 | 0.99× |
+| native calls and arithmetic | 5.02 | 4.17 | 1.20× |
+| scope functions registered for batching | 4.46 | 1.61 | 2.76× |
+| the same with arithmetic | 4.93 | 1.50 | 3.30× |
+| `ctx_save` locals | 8.76 | 1.98 | 4.41× |
+
+Five saved inputs written with `set_saved` before the batch: 4.65 µs; bound with `batch_input`:
+1.73 µs (2.68×).
 
 Unsafe mode makes the `process()` loop cheaper, so the gains shrink (2.8× on arithmetic over
 arguments). The ordered batch costs the same as the loop. The three ways are timed in turn within

@@ -904,6 +904,51 @@ void system::register_operator(std::string name, const operator_props& propertie
 }
 
 
+// Both call forms of `f` (function and operator thunks), in both safety modes.
+template <auto f, typename HT, is_valid_t<HT> vf>
+void system::add_batch_fold() {
+  using F = decltype(f);
+  static_assert(detail::column_signature_v<F, HT>,
+                "A batch function takes at most 6 number, integer or bool operands (besides its scope) and returns one of them");
+  const auto* const fold = detail::column_fold_of<f, HT, vf>();
+  constexpr auto eff = on_effect_t<F, HT>(nullptr);
+  for (const function_t fp : {&userfunc<f, HT, vf, eff>, &userfunc_unsafe<f, HT, vf, eff>,
+                              &mathfunc<f, HT, vf>, &mathfunc_unsafe<f, HT, vf>}) {
+    const auto it = std::find_if(batch_folds.begin(), batch_folds.end(), [fp](const auto& b) { return b.scalar == fp; });
+    if (it == batch_folds.end()) batch_folds.push_back({fp, fold});
+  }
+}
+
+template <auto f>
+  requires(valid_function_type<decltype(f)>)
+void system::register_batch_function(std::string name, std::vector<std::string> func_args_names) {
+  using scope_type = scope_t<decltype(f)>;
+  register_batch_function<f, scope_type>(std::move(name), std::move(func_args_names));
+}
+
+template <auto f, typename HT, is_valid_t<HT> vf>
+  requires(valid_function_type<decltype(f)> && valid_stack_type_v<HT>)
+void system::register_batch_function(std::string name, std::vector<std::string> func_args_names) {
+  add_batch_fold<f, HT, vf>();
+  register_function<f, HT, on_effect_t<decltype(f), HT>(nullptr), vf>(std::move(name), std::move(func_args_names));
+}
+
+template <auto f>
+  requires(valid_function_type<decltype(f)>)
+void system::register_batch_operator(std::string name, const std::string_view& properties_as) {
+  using scope_type = scope_t<decltype(f)>;
+  add_batch_fold<f, scope_type, &is_valid<scope_type>>();
+  register_operator<f, scope_type, &is_valid<scope_type>>(std::move(name), properties_as);
+}
+
+template <auto f>
+  requires(valid_function_type<decltype(f)>)
+void system::register_batch_operator(std::string name, const operator_props& properties) {
+  using scope_type = scope_t<decltype(f)>;
+  add_batch_fold<f, scope_type, &is_valid<scope_type>>();
+  register_operator<f, scope_type, &is_valid<scope_type>>(std::move(name), properties);
+}
+
 template<auto f, typename HT, is_valid_t<HT> vf>
   requires(utils::is_function_v<decltype(f)> && valid_stack_type_v<HT>)
 void system::register_function_iter(std::string name, std::vector<std::string> func_args_names, custom_init_fn_t init_f) {
@@ -1120,6 +1165,9 @@ void system::parse_context::init(const system& sys, container& c) {
   c.prng_state = gen_value();
   whole_compile = &system::compile_whole<RETURN_T, ROOT_T>;
   initialized = true;
+  for (const auto& decl : declared_saved) {
+    if (c.find_saved(decl.name) == SIZE_MAX) c.saved.push_back({sys.store_string(&c, decl.name), decl.type});
+  }
 
   if constexpr (!utils::is_void_v<root_type_t>) {
     if (c.args.empty()) {
@@ -1160,6 +1208,7 @@ void system::compile_whole(const system& sys, std::string_view name, std::string
   ctx.max_stack_limit = settings.max_stack_limit;
   ctx.max_saved_limit = settings.max_saved_limit;
   ctx.fixed_script_state = settings.fixed_script_state;
+  ctx.declared_saved = settings.declared_saved;
   container scr;
   sys.compile_text<RETURN_T, ROOT_T>(name, text, ctx, scr);
   warnings = std::move(ctx.warnings);
@@ -1219,7 +1268,7 @@ void system::compile_text(std::string_view name, std::string_view text, parse_co
 
   finalize_resource_usage(ctx, scr);
   optimize_commands(ctx, scr);
-  scr.prepare_batch_regions();
+  scr.prepare_batch_regions(batch_folds);
 
   scr.build_description_index();
   compact_source_storage(&scr);

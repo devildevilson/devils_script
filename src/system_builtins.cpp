@@ -135,7 +135,7 @@ struct packet_rule { function_t scalar; const column_fold* fold; };
 
 template <auto f>
 constexpr auto packet_pair(const function_t safe, const function_t unsafe) {
-  constexpr auto fold = no_throw_fold<f>(std::make_index_sequence<utils::function_arguments_count<decltype(f)>>{});
+  constexpr auto fold = column_fold_of<f>();
   return std::array{packet_rule{safe, fold}, packet_rule{unsafe, fold}};
 }
 
@@ -164,10 +164,10 @@ To cast_number(const From value) noexcept { return To(value); }
 
 const column_fold* find_column_fold(const function_t scalar) noexcept {
   if (scalar == &convert<script_int_t, script_float_t> || scalar == &convert_unsafe<script_int_t, script_float_t>) {
-    return &column_fold_for<&cast_number<script_int_t, script_float_t>, 0>;
+    return column_fold_of<&cast_number<script_int_t, script_float_t>, utils::void_t, &is_valid<utils::void_t>>();
   }
   if (scalar == &convert<bool, script_float_t> || scalar == &convert_unsafe<bool, script_float_t>) {
-    return &column_fold_for<&cast_number<bool, script_float_t>, 0>;
+    return column_fold_of<&cast_number<bool, script_float_t>, utils::void_t, &is_valid<utils::void_t>>();
   }
   // Match the exact scalar thunk and safety mode to preserve consumer overloads.
   using namespace internal;
@@ -187,6 +187,9 @@ const column_fold* find_column_fold(const function_t scalar) noexcept {
     function_pair<&rawfloor>(), function_pair<&rawceil>(), function_pair<&rawround>(), function_pair<&rawtrunc>(),
     function_pair<&rawsqrt>(), function_pair<&rawinversesqrt>(), function_pair<&rawinv>(), function_pair<&rawsign>(),
     function_pair<&rawsclamp>(), function_pair<&rawstep>(), function_pair<&rawrndmix1>(), function_pair<&rawrndmix>(),
+    function_pair<&rawfma>(), function_pair<&rawfract>(), function_pair<&rawmix>(), function_pair<&rawsmoothstep>(),
+    function_pair<&rawexp>(), function_pair<&rawsin>(), function_pair<&rawcos>(), function_pair<&rawasin>(),
+    function_pair<&rawacos>(), function_pair<&rawtan>(), function_pair<&rawatan>(), function_pair<&rawtoint>(),
     packet_pair<&rawadd>(&sum, &sum_unsafe), packet_pair<&rawaddi>(&sumi, &sumi_unsafe),
     packet_pair<&rawmul>(&mul, &mul_unsafe), packet_pair<&rawnot>(&invb, &invb_unsafe),
     packet_pair<&rawneg>(&neg, &neg_unsafe), packet_pair<&rawpos>(&pos, &pos_unsafe),

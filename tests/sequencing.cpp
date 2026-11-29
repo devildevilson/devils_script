@@ -125,6 +125,12 @@ int64_t left_int(numeric_scope s) { return s.row->i; }
 int64_t right_int(numeric_scope s) { return s.row->j; }
 double custom_add(double a, double b) noexcept { return a + b + 50.0; }
 double twice(double value) { return value * 2.0; }
+// Caller math opted into batching. `batch_add` differs from the builtin so a wrong fold shows.
+double batch_add(double a, double b) noexcept { return a + b + 100.0; }
+int64_t batch_addi(int64_t a, int64_t b) noexcept { return int64_t(uint64_t(a) + uint64_t(b) + 7); }
+double batch_lerp(double a, double b, double t) noexcept { return a + (b - a) * t; }
+bool batch_less(double a, double b) noexcept { return a < b; }
+double plain_scale(double a) noexcept { return a * 3.0; }
 
 void register_numeric_scope(ds::system& sys) {
   sys.register_function<&left>("a");
@@ -313,7 +319,7 @@ TEST_CASE("batch regions access only active rows and preserve scalar diagnostics
   CHECK(rows[2]->stack.safe_get<double>() == scalar.stack.safe_get<double>());
 }
 
-TEST_CASE("batch regions read typed saved values after scalar writes") {
+TEST_CASE("batch regions carry ctx_save writes through columns") {
   ds::system sys;
   sys.init_basic_functions();
   sys.init_math();
@@ -323,7 +329,7 @@ TEST_CASE("batch regions read typed saved values after scalar writes") {
   })ds");
   size_t blocks = 0;
   for (size_t i = 0; i < script.cmds.size(); ++i) blocks += script.has_batch_region(i);
-  REQUIRE(blocks == 2);
+  REQUIRE(blocks == 1);   // the write and the read of `count` stay in one region
   ds::context first, second;
   const std::array rows{&first, &second};
   first.set_arg(script.find_arg("k"), int64_t(3));
@@ -332,6 +338,8 @@ TEST_CASE("batch regions read typed saved values after scalar writes") {
   process_independent_batches(script, rows);
   CHECK(first.get_return<double>() == 10.5);
   CHECK(second.get_return<double>() == -5.5);
+  CHECK(first.get_saved<int64_t>(script.find_saved("count")) == 4);
+  CHECK(second.get_saved<int64_t>(script.find_saved("count")) == -4);
 }
 
 TEST_CASE("typed batch kernels match resolved scalar arithmetic and comparison") {
@@ -439,6 +447,175 @@ TEST_CASE("batch planning respects operators registered by the caller") {
   process_independent_batches(loads, arg_rows);
   CHECK(third.get_return<double>() == 55.0);
   CHECK(fourth.get_return<double>() == 57.0);
+}
+
+namespace {
+void register_batch_math(ds::system& sys) {
+  constexpr ds::system::operator_props sum{11, ds::system::command_data::math_ftype::binary, ds::system::command_data::associativity::left};
+  constexpr ds::system::operator_props compare{8, ds::system::command_data::math_ftype::binary, ds::system::command_data::associativity::left};
+  sys.register_batch_operator<&batch_addi>("+", sum);
+  sys.register_batch_operator<&batch_add>("+", sum);
+  sys.register_batch_operator<&batch_less>("<", compare);
+  sys.register_batch_function<&batch_lerp>("lerp");
+  sys.register_function<&batch_add>("plain_add");   // same f: the opt-in covers this name too
+  sys.register_function<&plain_scale>("scale");     // noexcept, but not opted in
+}
+
+// Streams `src` in small chunks through the row-by-row parser.
+template <typename R>
+ds::container stream_compile(const ds::system& sys, const std::string_view src, const size_t chunk) {
+  tavl::parser p;
+  sys.configure_parser(p);
+  ds::system::parse_context pc;
+  ds::container c;
+  pc.init<R, void>(sys, c);
+  size_t pos = 0;
+  bool finished = false;
+  for (;;) {
+    const auto [ev, err] = sys.parse("streamed", p, pc, c);
+    REQUIRE(err.no_error());
+    if (ev.type == tavl::event_type::eof) break;
+    if (ev.type == tavl::event_type::not_enought_data) {
+      if (pos < src.size()) { p.flush(src.substr(pos, chunk)); pos += chunk; }
+      else if (!finished) { p.finish(); finished = true; }
+    }
+  }
+  return c;
+}
+
+size_t count_regions(const ds::script_container& script) {
+  size_t n = 0;
+  for (size_t i = 0; i < script.cmds.size(); ++i) n += script.has_batch_region(i);
+  return n;
+}
+
+// Bit-identical, except that a NaN matches any NaN: which operand's NaN an IEEE operation returns
+// is unspecified, and the compiler may commute operands differently in the column loop.
+template <typename T>
+bool same_bits(const T a, const T b) {
+  if constexpr (std::is_floating_point_v<T>) {
+    using bits = std::conditional_t<sizeof(T) == 8, uint64_t, uint32_t>;
+    return std::isnan(a) ? std::isnan(b) : std::bit_cast<bits>(a) == std::bit_cast<bits>(b);
+  } else return a == b;
+}
+
+// Runs `script` over `rows` inputs with process() and with independent batches split at `width`.
+template <typename R, typename Fill>
+void check_batch_matches_scalar(const ds::script_container& script, const size_t rows, const size_t width, Fill fill) {
+  std::vector<ds::context> scalar(rows), batch(rows);
+  std::vector<ds::context*> ptrs;
+  for (size_t i = 0; i < rows; ++i) {
+    fill(scalar[i], i);
+    fill(batch[i], i);
+    script.process(&scalar[i]);
+    ptrs.push_back(&batch[i]);
+  }
+  for (size_t start = 0; start < rows; start += width) {
+    script.process_batch(std::span(ptrs).subspan(start, std::min(width, rows - start)), ds::batch_order::independent);
+  }
+  for (size_t i = 0; i < rows; ++i) {
+    CAPTURE(i);
+    CHECK(same_bits(batch[i].get_return<R>(), scalar[i].get_return<R>()));
+    CHECK(batch[i].stack.size() == 0);
+  }
+}
+} // namespace
+
+TEST_CASE("caller math registered for batching forms column regions") {
+  for (const bool safe : {true, false}) {
+    CAPTURE(safe);
+    ds::system sys;
+    if (!safe) sys.toggle_safety();
+    sys.init_basic_functions();
+    register_batch_math(sys);
+
+    const std::string_view source = "lerp(ctx:arg:x + ctx:arg:y, plain_add(ctx:arg:y, 1.0), ctx:arg:t)";
+    const auto parsed = sys.parse<double, void>("batched", source);
+    const auto streamed = stream_compile<double>(sys, source, 3);
+    for (const auto* script : {static_cast<const ds::script_container*>(&parsed), static_cast<const ds::script_container*>(&streamed)}) {
+      REQUIRE(script->has_batch_region(0));
+      CHECK(count_regions(*script) == 1);
+      const auto fill = [&](ds::context& ctx, const size_t i) {
+        ctx.set_arg(script->find_arg("x"), double(i) * 0.25);
+        ctx.set_arg(script->find_arg("y"), -double(i));
+        ctx.set_arg(script->find_arg("t"), 0.5);
+      };
+      check_batch_matches_scalar<double>(*script, 5, 64, fill);
+      ds::context probe;
+      fill(probe, 2);
+      script->process(&probe);
+      // (0.5 + -2 + 100) .. (-2 + 1 + 100), halfway
+      CHECK(probe.get_return<double>() == 98.5 + (99.0 - 98.5) * 0.5);
+    }
+
+    // A noexcept function without the opt-in stays on the scalar path.
+    const auto plain = sys.parse<double, void>("plain", "scale(ctx:arg:x) + ctx:arg:y");
+    CHECK(count_regions(plain) == 0);
+    const auto integer = sys.parse<int64_t, void>("integer", "ctx:arg:i + ctx:arg:j + 1");
+    CHECK(integer.has_batch_region(0));
+    const auto predicate = sys.parse<bool, void>("predicate", "ctx:arg:x + 1.0 < ctx:arg:y");
+    CHECK(predicate.has_batch_region(0));
+  }
+}
+
+TEST_CASE("batched caller math matches process() at numeric edges and in branches") {
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+  constexpr int64_t imax = std::numeric_limits<int64_t>::max();
+  constexpr int64_t imin = std::numeric_limits<int64_t>::min();
+  const std::array<double, 10> reals{0.0, -0.0, 1.0, -1.5, inf, -inf, nan, -nan, std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::max()};
+  const std::array<int64_t, 6> ints{0, 1, -1, imax, imin, imax - 3};
+  for (const bool safe : {true, false}) {
+    CAPTURE(safe);
+    ds::system sys;
+    if (!safe) sys.toggle_safety();
+    sys.init_basic_functions();
+    register_batch_math(sys);
+    sys.register_function<&fail>("fail");
+
+    const auto real = sys.parse<double, void>("reals", "lerp(ctx:arg:x + ctx:arg:y, ctx:arg:y + ctx:arg:x, ctx:arg:x)");
+    const auto integer = sys.parse<int64_t, void>("ints", "ctx:arg:i + ctx:arg:j + ctx:arg:i");
+    const auto mixed = sys.parse<double, void>("branches", "value_or = { ctx:arg:x < ctx:arg:y, lerp(ctx:arg:x, ctx:arg:y, 0.25) + 1.0, scale(ctx:arg:y + 2.0) }");
+    REQUIRE(real.has_batch_region(0));
+    REQUIRE(integer.has_batch_region(0));
+    REQUIRE(count_regions(mixed) >= 1);
+    for (const size_t width : {size_t(1), size_t(3), size_t(7), ds::script_container::max_independent_batch_size}) {
+      CAPTURE(width);
+      const size_t rows = reals.size() * reals.size();
+      check_batch_matches_scalar<double>(real, rows, width, [&](ds::context& ctx, const size_t i) {
+        ctx.set_arg(real.find_arg("x"), reals[i % reals.size()]);
+        ctx.set_arg(real.find_arg("y"), reals[i / reals.size()]);
+      });
+      check_batch_matches_scalar<double>(mixed, rows, width, [&](ds::context& ctx, const size_t i) {
+        ctx.set_arg(mixed.find_arg("x"), reals[i % reals.size()]);
+        ctx.set_arg(mixed.find_arg("y"), reals[i / reals.size()]);
+      });
+      check_batch_matches_scalar<int64_t>(integer, ints.size() * ints.size(), width, [&](ds::context& ctx, const size_t i) {
+        ctx.set_arg(integer.find_arg("i"), ints[i % ints.size()]);
+        ctx.set_arg(integer.find_arg("j"), ints[i / ints.size()]);
+      });
+    }
+
+    // Errors: a skipped branch never fails; the first failing row in input order is reported.
+    const auto guarded = sys.parse<double, void>("guarded", "value_or = { ctx:arg:x < 0.0, fail = ctx:arg:k, lerp(ctx:arg:x, 2.0, 0.5) + 1.0 }");
+    std::array<ds::context, 6> contexts;
+    std::array<ds::context*, 6> ptrs;
+    const auto fill = [&](const std::array<double, 6>& xs) {
+      for (size_t i = 0; i < contexts.size(); ++i) {
+        contexts[i].clear();
+        contexts[i].set_arg(guarded.find_arg("x"), xs[i]);
+        contexts[i].set_arg(guarded.find_arg("k"), int64_t(i));
+        ptrs[i] = &contexts[i];
+      }
+    };
+    fill({1.0, 2.0, 3.0, 4.0, 5.0, 6.0});
+    guarded.process_batch(ptrs, ds::batch_order::independent);
+    for (size_t i = 0; i < contexts.size(); ++i) CHECK(contexts[i].get_return<double>() == (double(i + 1) + 2.0) * 0.5 + 100.0 + 1.0);
+    fill({1.0, 2.0, -3.0, 4.0, -5.0, 6.0});
+    CHECK_THROWS_WITH(guarded.process_batch(ptrs, ds::batch_order::independent), "2");
+    CHECK(contexts[0].get_return<double>() == 1.5 + 100.0 + 1.0);
+    CHECK(contexts[1].get_return<double>() == 2.0 + 100.0 + 1.0);
+  }
 }
 
 TEST_CASE("batch scheduling skips inactive commands and reports the first failing input") {

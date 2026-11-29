@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `system::register_batch_function<f>` and `system::register_batch_operator<f>`: opt-in for host
+  functions in independent batches. The function takes up to six number, integer or bool operands,
+  optionally after a scope handle (scope and member functions), and may throw; the host promises
+  that it is pure (README, "Host functions in columns"). Overloads that replaced builtins used to
+  keep every region from forming.
+- `batch_input` and `process_batch(contexts, inputs)`: bind saved slots to one value per context or
+  one shared value. Column regions read them in place; a context receives them only when it leaves
+  column execution.
+- `parse_context::declare_saved<T>(name)`: saved slots that exist before the script runs, readable
+  with `ctx:saved:name` (for batch inputs).
+- All builtin numeric functions run as columns, including `exp`, the trigonometric functions,
+  `fma`, `fract`, `mix`, `smoothstep`, `clamp` and `to_int`.
+
+### Changed
+
+- Column regions keep `ctx_save` locals in columns and are bounded by live values (32 columns), not
+  by 16 instructions: a shape script with a dozen locals usually becomes one region. A region that
+  ends before a rooted script's erase pushes the root back.
+- A region publishes nothing until it has fully succeeded; a row whose input is malformed, whose scope
+  handle is invalid or whose host function throws reruns on the scalar path with the usual error.
+
 ## [2.0.0] - 2026-11-29
 
 A major release: several changes below alter what existing scripts do, and they are collected under

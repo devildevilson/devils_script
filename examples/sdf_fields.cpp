@@ -8,7 +8,9 @@
 //
 // The point and the shape parameters are one record. Each field is registered as a function of the
 // scope `shape_ref` through one getter template, so a script names them bare: `x`, `radius`, `half_x`.
-// Intermediate values go to saved slots with `ctx_save` and come back as `ctx:saved:name`.
+// The getters only read the record, so they are registered for batching: together with the builtin
+// math and the `ctx_save` locals, each shape compiles to one column region. Intermediate values go to
+// saved slots with `ctx_save` and come back as `ctx:saved:name`.
 #include "devils_script/system.h"
 
 #include <algorithm>
@@ -75,29 +77,29 @@ int main() {
   ds::system sys;
   sys.init_basic_functions();
   sys.init_math();
-  sys.register_function<&get<&shape_input::x>>("x");
-  sys.register_function<&get<&shape_input::y>>("y");
-  sys.register_function<&get<&shape_input::z>>("z");
-  sys.register_function<&get<&shape_input::a_x>>("a_x");
-  sys.register_function<&get<&shape_input::a_y>>("a_y");
-  sys.register_function<&get<&shape_input::a_z>>("a_z");
-  sys.register_function<&get<&shape_input::b_x>>("b_x");
-  sys.register_function<&get<&shape_input::b_y>>("b_y");
-  sys.register_function<&get<&shape_input::b_z>>("b_z");
-  sys.register_function<&get<&shape_input::radius>>("radius");
-  sys.register_function<&get<&shape_input::centre_x>>("centre_x");
-  sys.register_function<&get<&shape_input::centre_y>>("centre_y");
-  sys.register_function<&get<&shape_input::centre_z>>("centre_z");
-  sys.register_function<&get<&shape_input::half_x>>("half_x");
-  sys.register_function<&get<&shape_input::half_y>>("half_y");
-  sys.register_function<&get<&shape_input::half_z>>("half_z");
-  sys.register_function<&get<&shape_input::yaw_c>>("yaw_c");
-  sys.register_function<&get<&shape_input::yaw_s>>("yaw_s");
-  sys.register_function<&get<&shape_input::phase>>("phase");
-  sys.register_function<&get<&shape_input::tilt_x>>("tilt_x");
-  sys.register_function<&get<&shape_input::tilt_y>>("tilt_y");
-  sys.register_function<&get<&shape_input::angular>>("angular");
-  sys.register_function<&get<&shape_input::terrain_detail>>("terrain_detail");
+  sys.register_batch_function<&get<&shape_input::x>>("x");
+  sys.register_batch_function<&get<&shape_input::y>>("y");
+  sys.register_batch_function<&get<&shape_input::z>>("z");
+  sys.register_batch_function<&get<&shape_input::a_x>>("a_x");
+  sys.register_batch_function<&get<&shape_input::a_y>>("a_y");
+  sys.register_batch_function<&get<&shape_input::a_z>>("a_z");
+  sys.register_batch_function<&get<&shape_input::b_x>>("b_x");
+  sys.register_batch_function<&get<&shape_input::b_y>>("b_y");
+  sys.register_batch_function<&get<&shape_input::b_z>>("b_z");
+  sys.register_batch_function<&get<&shape_input::radius>>("radius");
+  sys.register_batch_function<&get<&shape_input::centre_x>>("centre_x");
+  sys.register_batch_function<&get<&shape_input::centre_y>>("centre_y");
+  sys.register_batch_function<&get<&shape_input::centre_z>>("centre_z");
+  sys.register_batch_function<&get<&shape_input::half_x>>("half_x");
+  sys.register_batch_function<&get<&shape_input::half_y>>("half_y");
+  sys.register_batch_function<&get<&shape_input::half_z>>("half_z");
+  sys.register_batch_function<&get<&shape_input::yaw_c>>("yaw_c");
+  sys.register_batch_function<&get<&shape_input::yaw_s>>("yaw_s");
+  sys.register_batch_function<&get<&shape_input::phase>>("phase");
+  sys.register_batch_function<&get<&shape_input::tilt_x>>("tilt_x");
+  sys.register_batch_function<&get<&shape_input::tilt_y>>("tilt_y");
+  sys.register_batch_function<&get<&shape_input::angular>>("angular");
+  sys.register_batch_function<&get<&shape_input::terrain_detail>>("terrain_detail");
 
   const std::array<std::pair<const char*, ds::container>, 3> shapes{{
     { "capsule", sys.parse<double, shape_ref>("capsule", capsule) },
@@ -137,6 +139,19 @@ int main() {
   }
 
   int failures = 0;
+  for (size_t s = 0; s < shapes.size(); ++s) {
+    const auto& script = shapes[s].second;
+    size_t regions = 0;
+    for (size_t pc = 0; pc < script.cmds.size(); ++pc) regions += script.has_batch_region(pc);
+    std::printf("%s: %zu commands, %zu column region(s)\n", shapes[s].first, script.cmds.size(), regions);
+    // The scalar VM gives the same distances.
+    for (size_t i = 0; i < count; ++i) {
+      ds::context scalar;
+      scalar.set_arg(0, shape_ref{ &inputs[i] });
+      script.process(&scalar);
+      if (scalar.get_return<double>() != distances[s][i]) ++failures;
+    }
+  }
   std::printf("%6s %10s %10s %10s\n", "x", "capsule", "box", "rubble");
   for (size_t i = 0; i < count; ++i) {
     std::printf("%6.2f %10.4f %10.4f %10.4f\n", inputs[i].x, distances[0][i], distances[1][i], distances[2][i]);

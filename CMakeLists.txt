@@ -115,6 +115,7 @@ set(HDR_LIST
   include/devils_script/basic_functions.h
   include/devils_script/template_functions.h
   include/devils_script/prng.h
+  include/devils_script/detail/column_fold.h
 )
 
 set(SRC_LIST
@@ -178,6 +179,7 @@ if (DS_BUILD_TESTS)
     tests/optimizer.cpp
     tests/numbers.cpp
     tests/sequencing.cpp
+    tests/batch_columns.cpp
     tests/main.cpp
     tests/basics.cpp
     tests/statements.cpp

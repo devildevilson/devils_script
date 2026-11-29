@@ -15,3 +15,14 @@ try_compile(NEGATIVE SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/iterator.cpp"
 if (NEGATIVE OR NOT NEGATIVE_LOG MATCHES "Iterator return type must be void, bool, or a script arithmetic type")
   message(FATAL_ERROR "Unsupported iterator did not fail with the expected diagnostic: ${NEGATIVE_LOG}")
 endif()
+try_compile(BATCH_POSITIVE SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/batch.cpp"
+  CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${INCLUDE_DIRECTORIES}" OUTPUT_VARIABLE BATCH_POSITIVE_LOG)
+if (NOT BATCH_POSITIVE)
+  message(FATAL_ERROR "Batch positive control failed: ${BATCH_POSITIVE_LOG}")
+endif()
+try_compile(BATCH_NEGATIVE SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/batch.cpp"
+  CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${INCLUDE_DIRECTORIES}"
+  COMPILE_DEFINITIONS -DNEGATIVE OUTPUT_VARIABLE BATCH_NEGATIVE_LOG)
+if (BATCH_NEGATIVE OR NOT BATCH_NEGATIVE_LOG MATCHES "A batch function takes at most 6 number")
+  message(FATAL_ERROR "A fallible batch function did not fail with the expected diagnostic: ${BATCH_NEGATIVE_LOG}")
+endif()
