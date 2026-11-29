@@ -4,7 +4,11 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.1.0] - 2026-11-29
+
+A minor release about independent batches: host math, scope functions and `ctx_save` locals now run
+as columns, and batch inputs can be bound without writing them into every context. Scripts compute
+the same results as in 2.0.0.
 
 ### Added
 
