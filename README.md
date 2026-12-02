@@ -34,6 +34,7 @@ width, the batch size, and version definitions propagate through the library tar
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `DS_ARCH` | `AVX` on x86, `OFF` otherwise | ISA baseline for devils_script's own sources: `OFF`, `AVX`, `AVX2`, `NATIVE`. No SIMD intrinsics live in the headers, so this has no ABI impact and consumers pick their own arch. |
+| `DS_IGNORE_FP_ENV` | `ON` | GCC/Clang: build devils_script's own sources with `-fno-math-errno -fno-trapping-math`. Results are bit-identical; math no longer sets `errno` and FP exception flags are not preserved, which lets more column operations vectorize (`sqrt`, `floor`/`ceil`/`trunc`/`round`, `max`/`min`). Turn it off if the host reads `errno` after math or unmasks FP exceptions. |
 | `DS_32BIT` | `OFF` | Use `int32_t` / `float` for script numbers instead of `int64_t` / `double`. This changes the public stack layout and propagates to consumers. |
 | `DS_BATCH_SIZE` | `64` | Maximum number of rows in an independent batch, 1 to 1024. Sets the width of its `std::bitset` mask and the capacity of its temporary buffers, which live on the C++ stack (about 8 KiB per 64 rows). |
 | `DS_BUILD_TESTS` | `ON` | Build the doctest test suite. |

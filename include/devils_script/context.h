@@ -352,10 +352,13 @@ auto context::safe_get_return() const -> final_stack_el_t<T> {
 template <typename T> requires(valid_stack_type<T>)
 void context::set_return(const T& val) {
   using basic_T = final_stack_el_t<T>;
+  // Fields are written in place: copying a temporary any_stack stalls store forwarding.
   if constexpr (is_typeless_v<basic_T>) {
-    _return_value = any_stack(val._mem, val.type());
+    memcpy(_return_value._mem, val._mem, MAXIMUM_STACK_VAL_SIZE);
+    _return_value._type = val.type();
   } else {
-    _return_value = any_stack(val);
+    detail::store_stack_bytes(_return_value._mem, basic_T(val));
+    _return_value._type = utils::type_name<basic_T>();
   }
 }
 

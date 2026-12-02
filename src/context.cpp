@@ -23,7 +23,10 @@ context::context(const size_t stack_capacity, const size_t saved_capacity)
 
 context::context() : context(stack_size, local_vars_size) {}
 
-void context::set_return(const std::string_view& type, const stack_element& el) { _return_value = any_stack(el.mem, type); }
+void context::set_return(const std::string_view& type, const stack_element& el) {
+  memcpy(_return_value._mem, el.mem, MAXIMUM_STACK_VAL_SIZE);
+  _return_value._type = type;
+}
 std::string_view context::arg_type(const int64_t index) const { return args_stack.type(index); }
 std::string_view context::saved_type(const int64_t index) const { return saved_stack.type(index); }
 std::string_view context::return_type() const { return _return_value.type(); }

@@ -37,10 +37,19 @@ T load_stack_bytes(const char* mem) noexcept {
   std::memcpy(bytes.data(), mem, sizeof(T));
   return std::bit_cast<T>(bytes);
 }
+// Small values are widened to whole 8-byte words: a slot written in narrower pieces stalls store
+// forwarding when it is next copied as a whole.
 template <typename T>
 void store_stack_bytes(char* mem, const T& value) noexcept {
-  std::memcpy(mem, &value, sizeof(T));
-  std::memset(mem + sizeof(T), 0, 16 - sizeof(T));
+  constexpr size_t size = sizeof(T);
+  if constexpr (std::endian::native == std::endian::little && (size == 1 || size == 2 || size == 4 || size == 8)) {
+    using bits = std::conditional_t<size == 1, uint8_t, std::conditional_t<size == 2, uint16_t, std::conditional_t<size == 4, uint32_t, uint64_t>>>;
+    const uint64_t words[2] = {uint64_t(std::bit_cast<bits>(value)), 0};
+    std::memcpy(mem, words, 16);
+  } else {
+    std::memcpy(mem, &value, size);
+    std::memset(mem + size, 0, 16 - size);
+  }
 }
 }
 

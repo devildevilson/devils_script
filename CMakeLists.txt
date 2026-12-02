@@ -21,6 +21,11 @@ option(DS_BUILD_EXAMPLES "Build examples for devils_script" ON)
 # ISA for auto-vectorizing devils_script's own sources. Applied PRIVATE; not forced on
 # consumers (they pick their own arch). No SIMD intrinsics in headers, so no ABI impact.
 include(cmake/architecture.cmake)
+# GCC/Clang: math functions don't set errno and FP ops are assumed not to trap. Results stay
+# bit-identical (only errno and the FP exception flags are affected); it lets sqrt, floor/ceil/trunc/round
+# and NaN-aware max/min vectorize in column folds. Off if the host reads errno after math or unmasks
+# FP exceptions. Applied PRIVATE like DS_ARCH.
+option(DS_IGNORE_FP_ENV "Compile with -fno-math-errno -fno-trapping-math (GCC/Clang)" ON)
 # Width of the language's own numbers. OFF: int64/double. ON: int32/float. This changes the
 # layout of stack values and the meaning of the public accessors, so it propagates PUBLIC - a
 # consumer has to see the same setting the library was built with.
@@ -76,6 +81,7 @@ target_compile_options(devils_script_options INTERFACE
   # Fat LTO objects: the static archive carries both real machine code and LTO bitcode, so it links
   # whether or not the consumer enables LTO. GCC only — Clang's fat-object support is unstable.
   $<$<AND:$<CONFIG:Release,MinSizeRel,RelWithDebInfo>,$<CXX_COMPILER_ID:GNU>>:-ffat-lto-objects>
+  "$<$<AND:$<BOOL:${DS_IGNORE_FP_ENV}>,$<CXX_COMPILER_ID:GNU,Clang>>:-fno-math-errno;-fno-trapping-math>"
 )
 # LTO must also be passed at link time (where the actual whole-program optimization runs), with the
 # same value as at compile time so GCC/Clang don't warn about a mismatch. MSVC pairs /GL with /LTCG.
