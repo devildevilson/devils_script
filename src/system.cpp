@@ -10,6 +10,7 @@
 #include <vector>
 #include "devils_script/context.h"
 #include "devils_script/string-utils.hpp"
+#include "packet_math.h"
 
 // Compiler and public system entry points. Whole scripts and streamed rows both lower from
 // normalized prefix blocks into a typed command stream. Scope dispatch, overload resolution,
@@ -28,19 +29,25 @@
 namespace devils_script {
 
 namespace {
+// How much a failed overload candidate says about the script. Overload resolution reports the
+// highest one: an overload that cannot return the expected type, or whose argument has another
+// type, is usually just the wrong overload, while any other error is the script's own.
+enum class rejection : uint8_t { return_type, argument_type, error };
+
 // The innermost dispatch_node with a position locates this error.
 class parse_rejected final : public std::runtime_error {
 public:
-  explicit parse_rejected(const std::string& msg) : std::runtime_error(msg), reason(msg) {}
-  parse_rejected(const std::string& reason, const size_t line, const size_t column, const std::string& full)
-    : std::runtime_error(full), reason(reason), line(line), column(column) {}
+  explicit parse_rejected(const std::string& msg, const rejection kind = rejection::error) : std::runtime_error(msg), reason(msg), kind(kind) {}
+  parse_rejected(const std::string& reason, const size_t line, const size_t column, const std::string& full, const rejection kind)
+    : std::runtime_error(full), reason(reason), line(line), column(column), kind(kind) {}
   std::string reason;              // what went wrong, without the position
   size_t line = 0, column = 0;     // where; 0 = not known yet
+  rejection kind = rejection::error;
   bool positioned() const noexcept { return line != 0; }
 };
 
-parse_rejected positioned_error(const std::string& reason, const size_t line, const size_t column, const std::string& details) {
-  return parse_rejected(reason, line, column, std::format("@ {}:{}: {}", line, column, details));
+parse_rejected positioned_error(const std::string& reason, const size_t line, const size_t column, const std::string& details, const rejection kind) {
+  return parse_rejected(reason, line, column, std::format("@ {}:{}: {}", line, column, details), kind);
 }
 }
 
@@ -276,6 +283,10 @@ void system::toggle_optimizations() { this->optimize = !this->optimize; }
 bool system::optimizations() const { return this->optimize; }
 bool system::safety() const { return static_cast<bool>(this->safet); }
 [[noreturn]] void system::raise_error(const std::string& msg) const { throw parse_rejected(msg); }
+[[noreturn]] void system::raise_argument_type_error(const command_block& argument, const std::string& msg) const {
+  if (argument.empty() || argument.line() == 0) throw parse_rejected(msg, rejection::argument_type);
+  throw positioned_error(msg, argument.line(), argument.column(), msg, rejection::argument_type);
+}
 void system::raise_warning(const std::string& msg) const { warning(msg); }
 uint64_t system::get_seed() const { return seed; }
 void system::reseed(const uint64_t val) { seed = val; scripts_parsed.value = 0; }
@@ -328,7 +339,48 @@ static std::string_view description_kind_name(const container::description_node_
   return "unknown";
 }
 
-std::string system::dump_registered_functions() const {
+namespace {
+std::string_view operator_position_name(const int32_t mtype) noexcept {
+  using math_ftype = system::command_data::math_ftype;
+  switch (static_cast<math_ftype>(mtype)) {
+    case math_ftype::prefix: return "prefix";
+    case math_ftype::binary: return "binary";
+    case math_ftype::postfix: return "postfix";
+  }
+  return "binary";
+}
+
+std::string json_string(const std::string_view text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) out += std::format("\\u{:04x}", static_cast<unsigned>(c));
+        else out += c;
+    }
+  }
+  return out + "\"";
+}
+
+// `base: double, bonus: double?, value: (item) -> void`
+std::string argument_list(const system::command_data& data) {
+  std::string out;
+  for (const auto& a : data.arguments) {
+    if (!out.empty()) out += ", ";
+    if (!a.name.empty()) out += a.name + ": ";
+    if (!a.callback_input.empty()) out += std::format("({}) -> {}", a.callback_input, a.type);
+    else out += a.type;
+    if (a.optional) out += "?";
+  }
+  return out;
+}
+}
+
+std::string system::dump_registered_functions(const dump_format format) const {
   std::vector<const command_data*> entries;
   for (const auto& [name, overloads] : mfuncs) {
     (void)name;
@@ -342,21 +394,66 @@ std::string system::dump_registered_functions() const {
     return lhs->return_type < rhs->return_type;
   });
 
+  const auto has_batch = [&](const command_data& data) {
+    if (data.call == nullptr) return false;
+    if (detail::find_column_fold(data.call) != nullptr) return true;
+    return std::any_of(batch_folds.begin(), batch_folds.end(), [&](const auto& b) { return b.scalar == data.call; });
+  };
+  // Effects return void_t and free functions have a void scope: show both plainly.
+  const auto returns = [](const command_data& data) { return type_is_void(data.return_type) ? std::string_view("void") : data.return_type; };
+  const auto has_scope = [](const command_data& data) { return !type_is_void(data.expected_scope); };
+  const auto is_variadic = [](const command_data& data) {
+    return data.type == command_data::ftype::function_t && data.arg_count == INT32_MAX;
+  };
+
   std::string out;
+  if (format == dump_format::json) {
+    out += "{\"functions\":[";
+    for (size_t i = 0; i < entries.size(); ++i) {
+      const command_data& data = *entries[i];
+      const bool op = data.type == command_data::ftype::operator_t;
+      out += i == 0 ? "\n" : ",\n";
+      out += std::format("{{\"name\":{},\"form\":\"{}\",\"special\":{},\"scope\":{},\"kind\":\"{}\",\"builtin\":{}",
+                         json_string(data.name), command_data_ftype_name(data.type), data.special_form,
+                         has_scope(data) ? json_string(data.expected_scope) : std::string("null"),
+                         description_kind_name(data.description_kind), data.builtin);
+      if (op) {
+        out += std::format(",\"operator\":{{\"priority\":{},\"position\":\"{}\",\"associativity\":\"{}\"}}",
+                           data.priority, operator_position_name(data.arg_count), command_data_assoc_name(data.assoc));
+      }
+      if (!data.special_form) {
+        out += std::format(",\"returns\":{},\"category\":\"{}\",\"variadic\":{},\"batch\":{},\"signature\":{},\"arguments\":[",
+                           json_string(returns(data)), get_user_function_type_name(data.category), is_variadic(data), has_batch(data),
+                           json_string(data.function_signature));
+        for (size_t j = 0; j < data.arguments.size(); ++j) {
+          const auto& a = data.arguments[j];
+          if (j != 0) out += ",";
+          out += std::format("{{\"name\":{},\"type\":{},\"optional\":{}", json_string(a.name), json_string(a.type), a.optional);
+          if (!a.callback_input.empty()) out += std::format(",\"callback_input\":{}", json_string(a.callback_input));
+          out += "}";
+        }
+        out += "]";
+      }
+      out += "}";
+    }
+    out += "\n]}\n";
+    return out;
+  }
+
   out += std::format("registered functions: {}\n", entries.size());
   for (const command_data* data : entries) {
-    out += std::format(
-      "{} '{}' scope='{}' returns='{}' args={} priority={} assoc={} kind={} signature='{}'\n",
-      command_data_ftype_name(data->type),
-      data->name,
-      data->expected_scope,
-      data->return_type,
-      data->arg_count,
-      data->priority,
-      command_data_assoc_name(data->assoc),
-      description_kind_name(data->description_kind),
-      data->function_signature
-    );
+    out += std::format("{} '{}'", command_data_ftype_name(data->type), data->name);
+    out += has_scope(*data) ? std::format(" scope='{}'", data->expected_scope) : std::string(" scope=none");
+    if (data->type == command_data::ftype::operator_t) {
+      out += std::format(" position={} priority={} assoc={}", operator_position_name(data->arg_count), data->priority, command_data_assoc_name(data->assoc));
+    }
+    if (data->special_form) {
+      out += std::format(" form=special kind={}\n", description_kind_name(data->description_kind));
+      continue;
+    }
+    out += std::format(" returns='{}' arguments=({}){} category={} kind={} batch={} signature='{}'\n",
+                       returns(*data), argument_list(*data), is_variadic(*data) ? " variadic" : "", get_user_function_type_name(data->category),
+                       description_kind_name(data->description_kind), has_batch(*data) ? "yes" : "no", data->function_signature);
   }
 
   return out;
@@ -427,6 +524,24 @@ void system::reject_ignored_condition(const command_block& arg_block, const std:
     raise_error(std::format("'condition' in an argument of '{}' is never evaluated; use a conditional term of ADD/MUL or 'select'", function));
 }
 
+void system::check_named_arguments(const command_block& args, const std::string_view& function, const std::vector<std::string>& names) const {
+  std::vector<std::string_view> seen;
+  for (const auto& child : args.children()) {
+    const auto n = child.name();
+    if (n == "condition") continue;   // the call's own guard, consumed by the enclosing block
+    if (child.args_count() == 0)
+      raise_error(std::format("Function '{}' takes named arguments in braces, got a positional value '{}'; pass arguments by position as '{}(...)'", function, n, function));
+    if (std::find(names.begin(), names.end(), n) == names.end()) {
+      std::string known;
+      for (const auto& a : names) known += (known.empty() ? "'" : ", '") + a + "'";
+      raise_error(std::format("Function '{}' has no argument '{}' (expected {})", function, n, known));
+    }
+    if (std::find(seen.begin(), seen.end(), n) != seen.end())
+      raise_error(std::format("Argument '{}' of '{}' is given more than once", n, function));
+    seen.push_back(n);
+  }
+}
+
 void system::convert_top_to(parse_ctx* ctx, container* scr, const std::string_view& to, const std::string_view& what) const {
   if (type_is_any_type(to) || ctx->top() == to) return;
   if (!can_convert_implicitly(ctx->top(), to)) raise_error(std::format("{} returns '{}', but '{}' is expected", what, ctx->top(), to));
@@ -474,9 +589,11 @@ const system::command_data* system::resolve_function(parse_ctx* ctx, container* 
 
   std::optional<candidate_result> best;
   bool ambiguous = false;
-  std::vector<std::string> errors;
-  // If all candidates fail, report the furthest error.
-  std::optional<parse_rejected> furthest;
+  struct failure {
+    std::string_view signature;
+    parse_rejected error;
+  };
+  std::vector<failure> failures;
 
   // Try scoped candidates too. The winning one establishes the scope's type.
   const bool untyped_scope = type_is_element_view(current_scope);
@@ -493,10 +610,8 @@ const system::command_data* system::resolve_function(parse_ctx* ctx, container* 
     if (return_is_scalar && !type_is_void(ctx->expected_type) && !type_is_any_type(ctx->expected_type) && !type_is_element_view(ctx->expected_type) && data.return_type != ctx->expected_type) {
       const auto ret_cost = implicit_conversion_cost(data.return_type, ctx->expected_type);
       if (!ret_cost.has_value()) {
-        errors.push_back(std::format(
-          "candidate '{}' returns '{}', which cannot be converted to expected type '{}'",
-          data.function_signature, data.return_type, ctx->expected_type
-        ));
+        const auto msg = std::format("'{}' returns '{}', which cannot be converted to expected type '{}'", name, data.return_type, ctx->expected_type);
+        failures.push_back({ data.function_signature, parse_rejected(msg, rejection::return_type) });
         continue;
       }
       return_conversion_cost = *ret_cost;
@@ -530,24 +645,41 @@ const system::command_data* system::resolve_function(parse_ctx* ctx, container* 
         ambiguous = true;
       }
     } catch (const parse_rejected& ex) {
-      errors.push_back(std::format("candidate '{}': {}", data.function_signature, ex.what()));
-      if (ex.positioned() && (!furthest || std::tie(ex.line, ex.column) > std::tie(furthest->line, furthest->column))) furthest = ex;
+      failures.push_back({ data.function_signature, ex });
     } catch (const std::exception& ex) {
-      errors.push_back(std::format("candidate '{}': {}", data.function_signature, ex.what()));
+      failures.push_back({ data.function_signature, parse_rejected(ex.what()) });
     }
   }
 
   if (!best.has_value()) {
-    if (errors.empty()) raise_error(std::format("Could not find function '{}' for scope type '{}'", name, current_scope));
-    std::string reasons;
-    for (const auto& reason : errors) {
-      if (!reasons.empty()) reasons += "; ";
-      reasons += reason;
+    if (failures.empty()) raise_error(std::format("Could not find function '{}' for scope type '{}'", name, current_scope));
+    // The most telling failure: the highest kind, then the one that got furthest into the source.
+    const auto rank = [](const parse_rejected& e) { return std::make_tuple(e.kind, e.positioned(), e.line, e.column); };
+    const failure* chosen = &failures.front();
+    for (const auto& f : failures) if (rank(f.error) > rank(chosen->error)) chosen = &f;
+
+    if (chosen->error.kind == rejection::return_type && !chosen->error.positioned()) {
+      if (failures.size() == 1) throw chosen->error;
+      std::string reasons;
+      for (const auto& f : failures) reasons += std::format("{}candidate '{}': {}", reasons.empty() ? "" : "; ", f.signature, f.error.what());
+      throw parse_rejected(std::format("Could not resolve function '{}' for scope type '{}': {}", name, current_scope, reasons), rejection::return_type);
     }
-    if (furthest)
-      throw positioned_error(furthest->reason, furthest->line, furthest->column,
-                             std::format("{} (resolving '{}': {})", furthest->reason, name, reasons));
-    raise_error(std::format("Could not resolve function '{}' for scope type '{}': {}", name, current_scope, reasons));
+
+    // Other candidates that failed on an error of their own are worth listing; overloads of the
+    // wrong type are not.
+    std::string others;
+    if (chosen->error.kind == rejection::error) {
+      for (const auto& f : failures) {
+        if (&f == chosen || f.error.kind != rejection::error) continue;
+        if (f.error.reason == chosen->error.reason && f.error.line == chosen->error.line && f.error.column == chosen->error.column) continue;
+        others += std::format("{}'{}': {}", others.empty() ? "" : "; ", f.signature, f.error.what());
+      }
+    }
+    if (others.empty()) throw chosen->error;
+    const auto& e = chosen->error;
+    const auto full = std::format("{} (other candidates of '{}': {})", e.what(), name, others);
+    if (!e.positioned()) throw parse_rejected(full, e.kind);
+    throw parse_rejected(e.reason, e.line, e.column, full, e.kind);
   }
 
   if (ambiguous) {
@@ -1093,7 +1225,7 @@ size_t system::dispatch_node(parse_ctx* ctx, container* scr, const command_block
     return dispatch_node_impl(ctx, scr, block, override_lvalue);
   } catch (const parse_rejected& e) {
     if (e.positioned() || block.empty() || block.line() == 0) throw;
-    throw positioned_error(e.reason, block.line(), block.column(), e.what());
+    throw positioned_error(e.reason, block.line(), block.column(), e.what(), e.kind);
   }
 }
 
@@ -1257,6 +1389,8 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
 
   const bool is_not_overriden = override_lvalue.empty();
   const bool is_condition = block.name() == "condition";
+  if (is_condition && is_not_overriden)
+    raise_error("'condition' is not allowed here; it guards an effect block, a term of ADD, MUL, AND or OR, or a body of select/sequence/switch/random");
   const bool is_subblock = funcname == "__empty_lvalue";
   if (is_subblock) {
     auto curid = basicf::object_block;
@@ -1344,6 +1478,11 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
   // skipped only where its parent delegated the condition (it then reads the invalid element pushed
   // here as "skipped").
   if (const auto cond = block.find("condition"); !cond.empty()) {
+    // The effect root may hold a lone condition: a streamed script compiles it as a row of its own.
+    bool guards_something = block.name() == "__effect_block";
+    for (const auto& child : block.children()) guards_something = guards_something || child.name() != "condition";
+    if (!guards_something) raise_error("'condition' guards an empty block; write it inside the block it should guard");
+
     const auto claimed = [&](const std::vector<const void*>& list) {
       return std::find(list.begin(), list.end(), cond.data.data()) != list.end();
     };

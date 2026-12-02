@@ -74,6 +74,35 @@ std::vector<std::string_view> make_argument_type_list() {
   });
   return out;
 }
+
+// Argument names, types and optionality for the dump; a callback reports its element and result types.
+template <typename F, size_t first_argument_index>
+std::vector<system::command_data::argument_info> make_argument_info(const std::vector<std::string>& names) {
+  std::vector<system::command_data::argument_info> out;
+  constexpr size_t sig_args_count = utils::function_arguments_count<F>;
+  utils::static_for<sig_args_count - first_argument_index>([&](auto index) {
+    constexpr size_t arg_index = first_argument_index + index;
+    using raw_type = std::remove_cvref_t<utils::function_argument_type<F, arg_index>>;
+    system::command_data::argument_info info;
+    if (index < names.size()) info.name = names[index];
+    if constexpr (is_valid_argument_function_v<raw_type>) {
+      using value_type = std::remove_cvref_t<utils::function_result_type<raw_type>>;
+      using input_type = std::remove_cvref_t<utils::function_argument_type<raw_type, 0>>;
+      if constexpr (utils::is_void_v<value_type>) info.type = "void";
+      else info.type = utils::type_name<final_stack_el_t<value_type>>();
+      info.callback_input = utils::type_name<final_stack_el_t<input_type>>();
+    } else {
+      using arg_type = final_stack_el_t<raw_type>;
+      if constexpr (utils::is_void_v<arg_type>) return;
+      else if constexpr (utils::is_optional_v<arg_type>) {
+        info.type = utils::type_name<final_stack_el_t<utils::optional_value_t<arg_type>>>();
+        info.optional = true;
+      } else info.type = utils::type_name<arg_type>();
+    }
+    out.push_back(std::move(info));
+  });
+  return out;
+}
 }
 
 template <typename Arg>
@@ -325,9 +354,9 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
 
   if constexpr (std::is_enum_v<value_arg_type>) {
     if (!ctx->is_ignore() && !ctx->is<int64_t>())
-      raise_error(std::format("Could not parse argument {} for function '{}': function expects enum '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
+      raise_argument_type_error(block, std::format("Could not parse argument {} for function '{}': function expects enum '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
   } else if (!is_typeless_v<value_arg_type> && !ctx->is_ignore() && !ctx->is<value_arg_type>()) {
-    raise_error(std::format("Could not parse argument {} for function '{}': function expects '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
+    raise_argument_type_error(block, std::format("Could not parse argument {} for function '{}': function expects '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
   }
 
   // Skip effects that leave no operand.
@@ -445,9 +474,9 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
 
   if constexpr (std::is_enum_v<value_arg_type>) {
     if (!ctx->is_ignore() && !ctx->is<int64_t>())
-      raise_error(std::format("Could not parse argument {} for function '{}': function expects enum '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
+      raise_argument_type_error(block, std::format("Could not parse argument {} for function '{}': function expects enum '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
   } else if (!is_typeless_v<value_arg_type> && !ctx->is_ignore() && !ctx->is<value_arg_type>()) {
-    raise_error(std::format("Could not parse argument {} for function '{}': function expects '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
+    raise_argument_type_error(block, std::format("Could not parse argument {} for function '{}': function expects '{}', but got '{}'", index, curfname, value_arg_type_name, ctx->top()));
   }
 
   // Skip effects that leave no operand.
@@ -511,6 +540,9 @@ template <auto f, typename HT, on_effect_t<decltype(f), HT> eff, is_valid_t<HT> 
   requires(valid_function_type<decltype(f)> && valid_stack_type_v<HT>)
 void system::register_function(std::string name, std::vector<std::string> func_args_names, custom_init_fn_t init_f) {
   using F = decltype(f);
+  constexpr size_t info_first_argument = size_t(!utils::is_void_v<std::remove_cvref_t<HT>> && is_not_member_function<F>);
+  auto arguments = detail::make_argument_info<F, info_first_argument>(func_args_names);
+  const bool special_form = static_cast<bool>(init_f);
 
   auto func = [func_args_names = std::move(func_args_names), init_f = std::move(init_f), registered_name = name]
     (emitter& e, const command_block& args) -> size_t
@@ -539,8 +571,16 @@ void system::register_function(std::string name, std::vector<std::string> func_a
       sys->raise_error(std::format("Trying to call function '{}' in wrong scope context: {} != {}", curfname, ctx->current_scope_type(), stn));
 
     if (!init_f) {
+      // Braces pass arguments by name, parentheses and `f = x` by position.
+      const bool by_name = !func_args_names.empty() && args.braced_args();
+      static const std::vector<std::string> no_names;
+      const auto& arg_names = by_name ? func_args_names : no_names;
+      if constexpr (uftype != user_function_type::object) {
+        if (by_name) sys->check_named_arguments(args, curfname, func_args_names);
+      }
+
       if constexpr (!unlimited_args) {
-        if (args_count != 0 && args.args_count() > args_count) sys->raise_error(std::format("Too many arguments for function '{}'", args.name()));
+        if (!by_name && args_count != 0 && args.args_count() > args_count) sys->raise_error(std::format("Too many arguments for function '{}'", args.name()));
         // A parameterless call only accepts a body if it returns a scope.
         if constexpr (args_count == 0 && uftype != user_function_type::object) {
           for (const auto& child : args.children()) {
@@ -649,8 +689,12 @@ void system::register_function(std::string name, std::vector<std::string> func_a
           }
         } else {
           // command_block b(args, 1) is first argument
+          if (by_name) {
+            for (const auto& name : func_args_names)
+              if (args.find(name).empty()) sys->raise_error(std::format("Could not find argument '{}' for function '{}'", name, curfname));
+          }
           size_t values = 0;
-          sys->parse_args<first_argument>(ctx, scr, args, 1, 0, func_args_names, [&](parse_ctx* ctx, container* scr, const size_t index, const command_block&) {
+          sys->parse_args<first_argument>(ctx, scr, args, 1, 0, arg_names, [&](parse_ctx* ctx, container* scr, const size_t index, const command_block&) {
             values += 1;
             if (index == 0) return;
 
@@ -665,6 +709,9 @@ void system::register_function(std::string name, std::vector<std::string> func_a
           const bool is_combinator = combinator == basicf::ADD || combinator == basicf::MUL || combinator == basicf::AND ||
                                      combinator == basicf::OR || combinator == basicf::NAND || combinator == basicf::NOR;
           const bool written_call = args.name() == registered_name && !is_combinator;
+          // A function with argument names is a plain two-argument call, not a fold.
+          if (!func_args_names.empty() && values != func_args_names.size())
+            sys->raise_error(std::format("Function '{}' takes {} arguments, got {}", curfname, func_args_names.size(), values));
           if (values == 0) sys->raise_error(std::format("'{}' produces no value", args.name()));
           if (written_call && values < 2) sys->raise_error(std::format("Function '{}' needs at least 2 arguments, got {}", curfname, values));
         }
@@ -672,7 +719,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
         ctx->unlimited_func_index = prev_index;
       } else {
         size_t offset = 1;
-        offset = sys->parse_args<first_argument_index, 0, F>(ctx, scr, args, offset, func_args_names);
+        offset = sys->parse_args<first_argument_index, 0, F>(ctx, scr, args, offset, arg_names);
         const size_t stack_size_with_args = ctx->stack_types.size();
         // For an effect, push its name on top of the args so on_effect can read it as a stack value.
         if constexpr (fn_is_set<eff>) sys->emit_command_name(ctx, scr, curfname);
@@ -768,6 +815,10 @@ void system::register_function(std::string name, std::vector<std::string> func_a
     std::move(func),
     utils::is_void_v<ret_type> ? container::description_node_kind::effect : container::description_node_kind::function
   };
+  mcd.arguments = std::move(arguments);
+  mcd.category = get_user_function_type<F>();
+  mcd.call = special_form ? nullptr : &userfunc<f, HT, vf, eff>;
+  mcd.special_form = special_form;
 
   register_function(std::move(mcd));
 }
@@ -827,6 +878,7 @@ void system::register_operator(std::string name, const operator_props& ps, custo
   static_assert(!utils::is_void_v<ret_type> && !std::is_same_v<ret_type, ignore_value>, "Operators must have a proper return value");
 
   detail::record_signature_equality<F>();
+  const bool special_form = static_cast<bool>(init_f);
   command_data mcd{
     name, stn, utils::type_name<ret_type>(), detail::make_argument_type_list<F, first_argument_index>(), utils::make_function_sig_string<F>(), ps.priority, static_cast<int32_t>(ps.mtype), ps.assoc, parse_ftype,
     [init_f = std::move(init_f)](emitter& e, const command_block& args) -> size_t {
@@ -891,6 +943,10 @@ void system::register_operator(std::string name, const operator_props& ps, custo
     },
     container::description_node_kind::operator_t
   };
+  mcd.arguments = detail::make_argument_info<F, first_argument_index>({});
+  mcd.category = uftype;
+  mcd.call = special_form ? nullptr : &mathfunc<f, HT, vf>;
+  mcd.special_form = special_form;
 
   register_function(std::move(mcd));
 }
@@ -961,6 +1017,8 @@ void system::register_function_iter(std::string name, std::vector<std::string> f
   constexpr auto stn = scope_type_name<scope_type>();
 
   detail::record_signature_equality<F>();
+  auto arguments = detail::make_argument_info<F, first_argument_index>(func_args_names);
+  const bool special_form = static_cast<bool>(init_f);
   command_data cd{
     name, stn, utils::type_name<ret_type>(), detail::make_argument_type_list<F, first_argument_index>(), utils::make_function_sig_string<F>(), 15, 50, command_data::associativity::right, parse_ftype,
     [func_args_names = std::move(func_args_names), init_f = std::move(init_f)]
@@ -1074,6 +1132,9 @@ void system::register_function_iter(std::string name, std::vector<std::string> f
     },
     container::description_node_kind::iterator
   };
+  cd.arguments = std::move(arguments);
+  cd.category = get_user_function_type<F, utils::function_result_type<F>, true>();
+  cd.special_form = special_form;
 
   register_function(std::move(cd));
 }

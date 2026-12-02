@@ -253,6 +253,9 @@ with scalar/vector overloads and explicit conversion rules.
 ## Script Features
 
 - Typed function registration with automatic scope inference.
+- Calls as `f = x`, `f = { ... }`, `f{ ... }` and `f(...)`. A function registered with argument names
+  takes them by name in braces, `f{ base = 1, bonus = 2 }`, and by position in parentheses or `f = x`,
+  `f(1, 2)`; braces reject unknown, repeated and positional entries.
 - Scoped calls with `:` and dotted scope paths, for example `country.leader:age`.
 - Nullable scoped calls with `?=`, which skip invalid branches and return a typed default.
 - Prefix, postfix, binary, and literal custom operators through `register_operator`.
@@ -299,7 +302,9 @@ liege ?= { condition = { age > 30 }, add_gold = 10 }   # the same, and does noth
 
 Where the block is a value, a false condition skips it the way the enclosing fold expects: `ADD`
 adds nothing, `MUL` multiplies by one, `AND` goes on with true, `OR` with false, and a string or
-object block moves to its next child. In an effect block the remaining siblings still run.
+object block moves to its next child. In an effect block the remaining siblings still run. A block
+that holds nothing but its `condition` is a compile error: `liege({ condition = ... }, add_gold(5))`
+would guard an empty block and run `add_gold` regardless.
 
 `switch` is a shorthand for `select`: `switch = { value = X, { value = Y, ... } }` behaves like
 `select = { { condition = { X == Y }, ... } }`. Case values and bodies run in the enclosing scope; the
@@ -531,6 +536,13 @@ debug views, and editor introspection.
 
 `container::make_table` remains available for the older node-view style traversal; tests keep
 it aligned with `describe`.
+
+`system::dump_registered_functions()` lists every registered overload: scope, return type, arguments
+with their names and optionality (`base: double, bonus: double?`), iterator callbacks with element and
+result types (`value: (city*) -> double`), whether it folds a variadic block, whether a batch runs it in
+columns, and the C++ signature. Builtin forms with their own syntax (`select`, `execute`, `AND`, ...)
+and functions registered from a hand-built `command_data` are marked `form=special`. Pass
+`dump_format::json` for the same data as JSON for editors and documentation generators.
 
 ## Benchmarks
 

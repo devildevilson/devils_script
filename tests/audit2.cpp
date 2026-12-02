@@ -3,6 +3,7 @@
 #include "devils_script/system.h"
 
 #include <cmath>
+#include <format>
 #include <functional>
 #include <optional>
 #include <string>
@@ -962,6 +963,89 @@ TEST_CASE("audit2 #36: f(...) and f{...} compile like f = {...}") {
       CHECK(second.a[0] == 5);
     }
     CHECK_THROWS_WITH(((void)sys.parse<double, void>("s", "max(1)(2)")), doctest::Contains("needs a function name"));
+  }
+}
+
+namespace {
+double named2(double base, double bonus) { return base * 10.0 + bonus; }
+double named3(double base, double bonus, double scale) { return (base * 10.0 + bonus) * scale; }
+}
+
+TEST_CASE("named arguments: braces pass them by name, parentheses and `f = x` by position") {
+  for (const auto cfg : configs) {
+    CAPTURE(cfg.safe);
+    CAPTURE(cfg.optimize);
+    auto sys = make(cfg);
+    // named2 has the shape of a fold, named3 does not: both paths take the same rules.
+    sys.register_function<&named2>("named2", { "base", "bonus" });
+    sys.register_function<&named3>("named3", { "base", "bonus", "scale" });
+    sys.register_function<&idi, void>("idn", { "v" });
+
+    CHECK(run<double>(sys, "named2 = { base = 1.0, bonus = 2.0 }") == 12.0);
+    CHECK(run<double>(sys, "named2{ bonus = 2.0, base = 1.0 }") == 12.0);
+    CHECK(run<double>(sys, "named2(1.0, 2.0)") == 12.0);
+    CHECK(run<double>(sys, "3.0 + named2{ base = 1.0, bonus = 2.0 } * named2(0.0, 2.0)") == 27.0);
+    CHECK(run<double>(sys, "named3{ scale = 2.0, base = 1.0, bonus = 2.0 }") == 24.0);
+    CHECK(run<double>(sys, "named3(1.0, 2.0, 2.0)") == 24.0);
+    CHECK(run<int64_t>(sys, "idn = 4") == 4);
+    CHECK(run<int64_t>(sys, "idn(4)") == 4);
+    CHECK(run<int64_t>(sys, "idn{ v = 4 }") == 4);
+
+    const auto fails = [&](const char* source, const char* message) {
+      CAPTURE(source);
+      CHECK_THROWS_WITH(((void)sys.parse<double, void>("s", source)), doctest::Contains(message));
+    };
+    fails("named2{ 1.0, 2.0 }", "takes named arguments in braces, got a positional value '1.0'");
+    fails("named2{ base = 1.0, bonus = 2.0, 7.0 }", "got a positional value '7.0'");
+    fails("named2{ base = 1.0, bonus = 2.0, extra = 3.0 }", "has no argument 'extra' (expected 'base', 'bonus')");
+    fails("named2{ base = 1.0, base = 2.0 }", "Argument 'base' of 'named2' is given more than once");
+    fails("named2{ base = 1.0 }", "Could not find argument 'bonus' for function 'named2'");
+    fails("named2(1.0, 2.0, 3.0)", "Function 'named2' takes 2 arguments, got 3");
+    fails("named2(1.0)", "Function 'named2' takes 2 arguments, got 1");
+    fails("named3{ base = 1.0, bonus = 2.0 }", "Could not find argument 'scale' for function 'named3'");
+    fails("named3(1.0, 2.0, 3.0, 4.0)", "Too many arguments for function 'named3'");
+  }
+}
+
+TEST_CASE("overload resolution reports the script's error, not the overloads of the wrong type") {
+  auto sys = make(configs[0]);
+  sys.register_function<&named2>("named2", { "base", "bonus" });
+  const auto message = [&]<typename R>(const char* source) -> std::string {
+    try { (void)sys.parse<R, big*>("s", source); } catch (const std::exception& e) { return e.what(); }
+    return "compiled";
+  };
+  // The integer ADD of a numeric root used to win with "cannot be converted to expected type 'long int'"
+  // and every candidate's reason followed, nested once per level.
+  CHECK(message.operator()<double>("other = { other = { big_id + named2{ base = 1 } } }") == "@ 1:30: Could not find argument 'bonus' for function 'named2'");
+  CHECK(message.operator()<double>("named2{ 1.0, 2.0 }").starts_with("@ 1:1: Function 'named2' takes named arguments in braces"));
+  CHECK(message.operator()<double>("big_id + 1.5 * nope") == "@ 1:16: Could not find function 'nope'");
+  // A wrong argument type is placed at the argument; the overload that got further wins.
+  CHECK(message.operator()<double>("max(1.0, other)") ==
+        std::format("@ 1:10: Could not parse argument 1 for function 'max': function expects 'double', but got '{}'", ds::utils::type_name<big*>()));
+  // Only a wrong type left: that is the error.
+  CHECK(message.operator()<int64_t>("big_id + named2(1.0, 2.0)") == "@ 1:10: 'named2' returns 'double', which cannot be converted to expected type 'long int'");
+}
+
+TEST_CASE("a condition that guards nothing is an error") {
+  for (const auto cfg : configs) {
+    CAPTURE(cfg.safe);
+    CAPTURE(cfg.optimize);
+    auto sys = make(cfg);
+    // The condition used to guard an empty block of its own and add_to_big ran regardless.
+    for (const auto source : { "other({ condition = big_id > 3 }, add_to_big(5))", "other = { { condition = big_id > 3 }, add_to_big = 5 }",
+                               "other = { condition = big_id > 3 }" }) {
+      CAPTURE(source);
+      CHECK_THROWS_WITH(((void)sys.parse<void, big*>("s", source)), doctest::Contains("'condition' guards an empty block"));
+    }
+    CHECK_THROWS_WITH(((void)sys.parse<double, void>("s", "{ condition = false, 1.0 }")), doctest::Contains("'condition' is not allowed here"));
+
+    big second{ { 0, 0, 1, 0 }, nullptr };
+    big root{ { 0, 0, 0, 0 }, &second };
+    const auto script = sys.parse<void, big*>("s", "other = { condition = big_id > 3, add_to_big = 5 }");
+    ds::context ctx;
+    ctx.set_arg(0, &root);
+    script.process(&ctx);
+    CHECK(second.a[0] == 0);
   }
 }
 

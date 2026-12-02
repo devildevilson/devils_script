@@ -238,6 +238,22 @@ TEST_CASE("Description golden (partial evaluation)") {
     CHECK(has_text(dump, "signature='double ("));
     CHECK(has_text(dump, "signature='int ("));
     CHECK(has_text(dump, "operator '+'"));
+    // Arguments with their names, iterator callbacks with element and result types, builtin forms.
+    CHECK(has_text(dump, std::format("function 'each_notable_person' scope='{}' returns='double' arguments=(filter: ({}) -> bool, value: ({}) -> double)",
+                                     ds::utils::type_name<city*>(), ds::utils::type_name<handle<person>>(), ds::utils::type_name<handle<person>>())));
+    CHECK(has_text(dump, "category=iterator_arithmetic kind=iterator batch=no"));
+    CHECK(has_text(dump, std::format("returns='void' arguments=({}) category=effect", ds::utils::type_name<ds::script_int_t>())));
+    CHECK(has_text(dump, "function 'max' scope=none returns='double' arguments=(double, double) variadic category=arithmetic kind=function batch=yes"));
+    CHECK(has_text(dump, "function 'select' scope=none form=special"));
+    CHECK(has_text(dump, "operator '+' scope=none position=binary priority=11 assoc=left"));
+
+    const std::string json = sys.dump_registered_functions(ds::system::dump_format::json);
+    CHECK(json.starts_with("{\"functions\":["));
+    CHECK(json.ends_with("]}\n"));
+    CHECK(has_text(json, "\"name\":\"each_city\",\"form\":\"function\",\"special\":false"));
+    CHECK(has_text(json, "\"arguments\":[{\"name\":\"value\",\"type\":\"double\",\"optional\":false,\"callback_input\":"));
+    CHECK(has_text(json, "{\"name\":\"select\",\"form\":\"function\",\"special\":true,\"scope\":null"));
+    CHECK(has_text(json, "\"operator\":{\"priority\":11,\"position\":\"binary\",\"associativity\":\"left\"}"));
   }
 
   SUBCASE("scope path") {

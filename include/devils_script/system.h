@@ -360,6 +360,20 @@ public:
     container::description_node_kind description_kind = container::description_node_kind::unknown;
     // Folding requires every overload of the name to be built-in.
     bool builtin = false;
+
+    // Introspection only: what dump_registered_functions reports.
+    struct argument_info {
+      std::string name;                  // empty when registered without argument names
+      std::string_view type;             // for an iterator callback, the type it returns
+      std::string_view callback_input;   // for an iterator callback, the element type; empty otherwise
+      bool optional = false;
+    };
+    std::vector<argument_info> arguments;
+    user_function_type category = user_function_type::effect;
+    function_t call = nullptr;           // the safe call instruction; batch support is looked up by it
+    // Parsed by its own init function, so arguments and signature say nothing. The typed register_*
+    // templates clear it for the functions they parse themselves.
+    bool special_form = true;
   };
 
   using custom_init_fn_t = std::function<void(emitter&, const command_block&, const std::vector<std::string> &)>;
@@ -469,6 +483,8 @@ public:
   void setup_type_conversion(parse_ctx* ctx, container* scr, const std::string_view& from, const std::string_view& to) const;
   // Conditions belong to ADD/MUL terms and select/sequence/switch/random bodies.
   void reject_ignored_condition(const command_block& arg_block, const std::string_view& function) const;
+  // A braced call of a function with argument names: every entry names an argument, once.
+  void check_named_arguments(const command_block& args, const std::string_view& function, const std::vector<std::string>& names) const;
   // A slot's first type is fixed. Later values must match or convert to it.
   std::string_view slot_value_type(parse_ctx* ctx, container* scr, const std::string_view& slot_type, const std::string_view& value_type,
                                    const bool value_on_top, const std::string_view& slot) const;
@@ -481,12 +497,16 @@ public:
   void toggle_optimizations();
   bool optimizations() const;
   [[noreturn]] void raise_error(const std::string &msg) const;
+  // The argument has another type than the function takes: placed at the argument, ranked below
+  // other errors when overload resolution picks what to report.
+  [[noreturn]] void raise_argument_type_error(const command_block& argument, const std::string& msg) const;
   void raise_warning(const std::string& msg) const;
   uint64_t get_seed() const;
   void reseed(const uint64_t val);   // also restarts the per-script sequence (see next_script_state)
   // Draw a per-script state reproducible for the same seed and parse order.
   uint64_t next_script_state() const noexcept;
-  std::string dump_registered_functions() const;
+  enum class dump_format { text, json };
+  std::string dump_registered_functions(const dump_format format = dump_format::text) const;
 
   // Install the execute resolver before parsing.
   void set_script_resolver(script_resolver_t resolver);
