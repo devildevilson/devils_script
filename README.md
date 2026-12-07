@@ -544,6 +544,30 @@ columns, and the C++ signature. Builtin forms with their own syntax (`select`, `
 and functions registered from a hand-built `command_data` are marked `form=special`. Pass
 `dump_format::json` for the same data as JSON for editors and documentation generators.
 
+### Execution counts
+
+`script_profile` (`devils_script/profile.h`) runs a script and counts every command it executes, by
+source position, including iterator and list callbacks and scripts called through `execute`:
+
+```cpp
+ds::script_profile profile;
+for (auto* ctx : contexts) profile.process(script, ctx);   // instead of script.process(ctx)
+std::cout << profile.report();
+```
+
+```
+rewards: 1000 runs
+     calls     commands   share  where
+      1000       101000   10.1%  rewards @ 1:1
+    100000       100000   10.0%  rewards @ 2:3
+     50000        50000    5.0%  rewards @ 3:37
+```
+
+`calls` is how often a position was entered, `commands` how many commands ran there - the
+interpreter's work on that line. The counts are exact; time is left to the caller around whole runs,
+since one command costs less than reading a clock. The plain `process()` carries no profiling code;
+`process_batch()` and `describe()` are not profiled.
+
 ## Benchmarks
 
 Three standalone benchmark targets (no test framework):

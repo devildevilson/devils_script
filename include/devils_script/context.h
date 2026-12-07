@@ -29,6 +29,8 @@
 
 namespace devils_script {
 
+struct script_profile;
+
 #ifndef DEVILS_SCRIPT_DEFAULT_STACK_SIZE
 #define DEVILS_SCRIPT_DEFAULT_STACK_SIZE 256
 #endif
@@ -126,6 +128,8 @@ struct context {
   any_stack _return_value;
 
   std::vector<std::vector<stack_element>> lists;
+  // Set by script_profile::process for the run it profiles; see profile.h.
+  script_profile* profile = nullptr;
 
   // Set the operand and saved stack capacities explicitly.
   context(const size_t stack_capacity, const size_t saved_capacity);

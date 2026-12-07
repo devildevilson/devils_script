@@ -1,5 +1,6 @@
 #include "devils_script/system.h"
 #include "packet_math.h"
+#include "profile_run.h"
 
 #include <algorithm>
 #include <bit>
@@ -505,7 +506,9 @@ static int64_t execute_script(int64_t arg, context* ctx, const script_container*
   for (size_t i = 0; i < nsaved; ++i) ctx->saved_stack._types[new_saved_base + i] = std::string_view();
   ctx->current_index = 0;
   ctx->entering_script = sub;     // the one nested entry process() accepts on a running context
-  sub->process(ctx);             // process() saves/restores current_script itself
+  // process() saves/restores current_script itself.
+  if (ctx->profile != nullptr) [[unlikely]] detail::process_profiled(*sub, ctx);
+  else sub->process(ctx);
 
   const any_stack result = ctx->_return_value;
 

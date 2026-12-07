@@ -1,6 +1,7 @@
 #include "devils_script/container.h"
 #include "devils_script/prng.h"
 #include "packet_block.h"
+#include "profile_run.h"
 
 #include <bit>
 #include <format>
@@ -84,6 +85,12 @@ void script_container::process(context* ctx) const {
   while (ctx->current_index < cmds.size()) {
     execute_command(cmds[ctx->current_index], ctx, this);
   }
+}
+
+void detail::process_profiled(const script_container& script, context* ctx) {
+  prepare_execution(script, ctx);
+  current_script_guard guard(ctx, &script);
+  run_script_profiled(script, ctx);
 }
 
 void script_container::prepare_batch_regions(const std::span<const detail::batch_fold_binding> registered) {
@@ -629,6 +636,10 @@ void container_view::process(context* ctx) const {
     ~frame_state_guard() { ctx->prng_state = state; }
   } frame_state{ ctx, ctx->prng_state };
   ctx->prng_state = prng::mix(frame_state.state, ++ctx->callback_calls);
+  if (ctx->profile != nullptr) [[unlikely]] {
+    ctx->current_index = start;
+    return detail::run_profiled(*scr, ctx, end);
+  }
   for (ctx->current_index = start; ctx->current_index < end; ++ctx->current_index) {
     const auto& cmd = scr->cmds[ctx->current_index];
     std::invoke(cmd.fp, cmd.arg, ctx, scr);

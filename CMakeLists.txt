@@ -128,6 +128,7 @@ set(SRC_LIST
   src/common.cpp
   src/context.cpp
   src/container.cpp
+  src/profile.cpp
   src/script_ast.cpp
   src/system_ast.cpp
   src/system_builtins.cpp
@@ -196,7 +197,8 @@ if (DS_BUILD_TESTS)
     tests/case1.cpp
     tests/introspection.cpp
     tests/disasm.cpp
-    tests/execute.cpp)
+    tests/execute.cpp
+    tests/profile.cpp)
   target_link_libraries(devils_script_tests devils_script devils_script_options doctest::doctest)
   add_test(NAME devils_script_tests COMMAND devils_script_tests)
   # Replaces the global operator new to count allocations, so it is its own executable.

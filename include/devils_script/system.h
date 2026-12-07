@@ -368,7 +368,7 @@ public:
       std::string_view callback_input;   // for an iterator callback, the element type; empty otherwise
       bool optional = false;
     };
-    std::vector<argument_info> arguments;
+    std::vector<argument_info> arguments = {};
     user_function_type category = user_function_type::effect;
     function_t call = nullptr;           // the safe call instruction; batch support is looked up by it
     // Parsed by its own init function, so arguments and signature say nothing. The typed register_*
