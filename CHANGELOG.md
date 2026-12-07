@@ -4,20 +4,39 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.1.1] - 2026-12-07
 
 ### Added
 
-- `DS_IGNORE_FP_ENV` CMake option (default `ON`, GCC/Clang, private): builds the library with
+- `script_profile` in `devils_script/profile.h` counts executions of bytecode commands by source
+  position during scalar runs, including iterator and list callbacks and scripts called through
+  `execute`. `report()` ranks source positions by the number of commands executed.
+- `system::dump_registered_functions()` now reports scope, return type, named and optional
+  arguments, iterator callback types, operator precedence and associativity, C++ signatures, and
+  support for column execution. `dump_format::json` exports the registry for editors and
+  documentation generators. Forms with custom parsing are marked as special.
+- The `DS_IGNORE_FP_ENV` CMake option (default `ON`, GCC/Clang) builds the library with
   `-fno-math-errno -fno-trapping-math`, so `sqrt`, `floor`, `ceil`, `trunc`, `round`, `fract`, `max`
-  and `min` vectorize in column regions. Results are unchanged.
+  and `min` can vectorize in column regions. Set `DS_IGNORE_FP_ENV=OFF` if the host relies on math
+  `errno` or unmasks floating-point exceptions. The flags apply only to the library's own sources.
 
 ### Changed
 
-- Setting a context's return value no longer copies a temporary `any_stack`: the copy stalled store
-  forwarding on every return. `process()` is about 5 ns faster per call, independent batches 15-25%.
-- Values narrower than 8 bytes (bool, and every number under `DS_32BIT`) are written to stack slots as
-  whole 8-byte words, so copying the slot no longer stalls store forwarding.
+- Functions registered with argument names accept named arguments in `f{...}` and `f = {...}`,
+  and positional arguments in `f(...)` and `f = x`. Braced calls reject unknown or repeated
+  names and positional entries.
+- Return values are written directly into the context to avoid store-forwarding stalls. Measurements
+  showed a saving of about 5 ns per `process()` call and a 15–25% speedup in independent batches.
+- On little-endian systems, narrow values such as bools and `DS_32BIT` numbers are written in whole
+  8-byte words so later copies of the stack slot can use store forwarding.
+
+### Fixed
+
+- When overload resolution fails, the compiler prioritizes errors in the script over type
+  mismatches from other candidates. Argument type errors point to the offending argument.
+- `condition` in a position where it cannot guard any code now produces a compile error. For
+  example, `liege({ condition = ... }, add_gold(5))` previously let `add_gold` run regardless of
+  the condition.
 
 ## [2.1.0] - 2026-11-29
 
