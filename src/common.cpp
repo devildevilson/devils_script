@@ -42,8 +42,8 @@ void detail::record_equality(const std::string_view type, const equality_fn_t fn
   if (cur) for (const auto& [name, f] : *cur) if (name == type) return;
   auto next = std::make_unique<equality_table>(cur ? *cur : equality_table{});
   next->emplace_back(type, fn);
-  equality_current.store(next.get(), std::memory_order_release);
   equality_tables.push_back(std::move(next));
+  equality_current.store(equality_tables.back().get(), std::memory_order_release);
 }
 
 bool stack_values_equal(const std::string_view type, const char* a, const char* b) {

@@ -128,6 +128,8 @@ struct context {
   any_stack _return_value;
 
   std::vector<std::vector<stack_element>> lists;
+  // Runtime element types for lists populated by the VM. Empty tags also support raw lists supplied by the host.
+  std::vector<std::string_view> list_types;
   // Set by script_profile::process for the run it profiles; see profile.h.
   script_profile* profile = nullptr;
 
@@ -179,6 +181,7 @@ struct context {
   std::string_view return_type() const;
   void clear();
   void create_lists(const script_container* scr);
+  std::string_view check_list_type(size_t slot, std::string_view expected) const;
 };
 
 template <typename T> requires(valid_stack_type<T>)

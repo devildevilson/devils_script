@@ -63,6 +63,8 @@ void prepare_execution(const script_container& script, context* ctx) {
     script.error_at(ctx, std::format("context saved-value stack too small: needs {} slots at base {}, but the context provides only {}", script.max_saved, ctx->saved_base, ctx->saved_stack._data.size()));
   if (!script.lists.empty() && ctx->list_base + script.lists.size() > ctx->lists.size())
     script.error_at(ctx, std::format("context has {} lists at base {}, but the script uses {}; call create_lists() first", ctx->lists.size(), ctx->list_base, script.lists.size()));
+  if (!script.lists.empty() && ctx->list_types.size() != ctx->lists.size())
+    ctx->list_types.resize(ctx->lists.size());
 
   // Reset root frames at entry. Nested frames are already initialized by the caller.
   if (ctx->current_script == nullptr) {
@@ -371,6 +373,7 @@ void container::describe(context* ctx, const description_callback_t& fn) const {
   }
   work.lists.reserve(std::max(max_lists, lists.size()));
   if (work.lists.size() < lists.size()) work.lists.resize(lists.size());
+  work.list_types.resize(work.lists.size());
   work.describing = true;
   bool stopped = false;
 
@@ -579,7 +582,7 @@ std::string disassemble(const container& scr) {
       case basicf::condjumpt_get: case basicf::andjump: case basicf::orjump:
         argstr = std::format(" -> {}", arg); break;
       case basicf::pushvalue:
-        argstr = std::format(" {}", std::bit_cast<double>(arg)); break;
+        argstr = std::format(" {}", unpack_float(arg)); break;
       case basicf::pushbool:
         argstr = std::format(" {}", arg != 0 ? "true" : "false"); break;
       default:

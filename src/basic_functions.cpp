@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include "devils_script/context.h"
 #include "devils_script/container.h"
@@ -616,9 +617,12 @@ int64_t list_pipeline(int64_t arg, context* ctx, const script_container* scr) {
   // after each one. They cannot change this list itself - the parser rejects that.
   const size_t slot = list_index + ctx->list_base;
   const auto list = [ctx, slot]() -> std::vector<stack_element>& { return ctx->lists[slot]; };
-  const auto type = scr->lists[list_index].type;
-  const auto stored_input = input_type_ref == 0 ? std::string_view() : scr->types[size_t(input_type_ref - 1)];
-  const auto input_type = stored_input.empty() ? type : stored_input;
+  const auto expected = input_type_ref == 0
+    ? (ctx->list_types[slot].empty() ? scr->lists[list_index].type : std::string_view())
+    : scr->types[size_t(input_type_ref - 1)];
+  using kind_t = container::list_pipeline_kind;
+  const auto input_type = kind == kind_t::add_to || kind == kind_t::clear || kind == kind_t::count || kind == kind_t::empty
+    ? expected : ctx->check_list_type(slot, expected);
   // Copied: a reference would dangle along with the list.
   const auto call = [&]<typename T>(const size_t i) -> T {
     const stack_element el = list()[i];
@@ -629,12 +633,15 @@ int64_t list_pipeline(int64_t arg, context* ctx, const script_container* scr) {
     case container::list_pipeline_kind::add_to: {
       const auto val = run_default_callback(ctx, scr, default_start, default_end);
       if (!input_type.empty() && val.type() != input_type) throw std::runtime_error(std::format("List expects '{}', got '{}'", input_type, val.type()));
+      ctx->check_list_type(slot, val.type());
       push_any_to_list(list(), val);
+      ctx->list_types[slot] = val.type();
       break;
     }
 
     case container::list_pipeline_kind::clear: {
       list().clear();
+      ctx->list_types[slot] = {};
       break;
     }
 
@@ -662,6 +669,7 @@ int64_t list_pipeline(int64_t arg, context* ctx, const script_container* scr) {
         push_any_to_list(tmp, val);
       }
       list().swap(tmp);
+      ctx->list_types[slot] = mapped_type;
       break;
     }
 
@@ -704,27 +712,42 @@ int64_t list_pipeline(int64_t arg, context* ctx, const script_container* scr) {
     }
 
     case container::list_pipeline_kind::min:
-    case container::list_pipeline_kind::max:
-    case container::list_pipeline_kind::average: {
-      bool found = false;
-      script_float_t ret = 0;
-      script_float_t sum = 0;
-      size_t count = 0;
+    case container::list_pipeline_kind::max: {
       const size_t size = list().size();
+      if (size == 0) {
+        ctx->stack.push(run_default_callback(ctx, scr, default_start, default_end));
+        break;
+      }
+      auto result = call.template operator()<script_float_t>(0);
+      for (size_t i = 1; i < size; ++i) {
+        const auto val = call.template operator()<script_float_t>(i);
+        result = kind == kind_t::min ? std::min(result, val) : std::max(result, val);
+      }
+      ctx->stack.push(result);
+      break;
+    }
+
+    case container::list_pipeline_kind::average: {
+      const size_t size = list().size();
+      if (size == 0) {
+        ctx->stack.push(run_default_callback(ctx, scr, default_start, default_end));
+        break;
+      }
+      constexpr auto limit = std::numeric_limits<script_float_t>::max();
+      script_float_t result = 0;
+      bool running_mean = false;
       for (size_t i = 0; i < size; ++i) {
-        const script_float_t val = call.template operator()<script_float_t>(i);
-        if (!found) { ret = val; found = true; }
-        else if (kind == container::list_pipeline_kind::min) ret = std::min(ret, val);
-        else if (kind == container::list_pipeline_kind::max) ret = std::max(ret, val);
-        sum += val;
-        count += 1;
+        const auto val = call.template operator()<script_float_t>(i);
+        const bool finite = std::isfinite(result) && std::isfinite(val);
+        if (!running_mean && finite && ((result > 0 && val >= limit - result) || (result < 0 && val <= -limit - result))) {
+          // Switch to a running mean before the sum overflows. Each callback runs once.
+          result /= script_float_t(i);
+          running_mean = true;
+        }
+        if (running_mean && finite) result = std::lerp(result, val, script_float_t(1) / script_float_t(i + 1));
+        else result += val;
       }
-      if (!found) {
-        const auto def = run_default_callback(ctx, scr, default_start, default_end);
-        ctx->stack.push(def);
-      } else {
-        ctx->stack.push(kind == container::list_pipeline_kind::average ? sum / script_float_t(count) : ret);
-      }
+      ctx->stack.push(running_mean ? result : result / script_float_t(size));
       break;
     }
 

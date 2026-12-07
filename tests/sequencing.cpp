@@ -521,6 +521,22 @@ void check_batch_matches_scalar(const ds::script_container& script, const size_t
 }
 } // namespace
 
+TEST_CASE("failed batch registrations preserve the scalar execution mode") {
+  ds::system sys;
+  sys.init_basic_functions();
+  constexpr ds::system::operator_props props{11, ds::system::command_data::math_ftype::binary, ds::system::command_data::associativity::left};
+  sys.register_function<&plain_scale>("scale");
+  sys.register_operator<&batch_add>("+", props);
+
+  CHECK_THROWS_WITH(sys.register_batch_function<&plain_scale>("scale"), doctest::Contains("already registered"));
+  CHECK_THROWS_WITH(sys.register_batch_operator<&batch_add>("+", props), doctest::Contains("already registered"));
+  CHECK(count_regions(sys.parse<double, void>("scale", "scale(ctx:arg:x)")) == 0);
+  CHECK(count_regions(sys.parse<double, void>("add", "ctx:arg:x + 1.0")) == 0);
+
+  sys.register_batch_function<&plain_scale>("batch_scale");
+  CHECK(count_regions(sys.parse<double, void>("scale", "scale(ctx:arg:x)")) == 1);
+}
+
 TEST_CASE("caller math registered for batching forms column regions") {
   for (const bool safe : {true, false}) {
     CAPTURE(safe);

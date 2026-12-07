@@ -632,6 +632,11 @@ script-domain types share one C++ type (e.g. a single `handle<entity>` with a ru
 engine treats them as one type and will not catch feeding the wrong entity to a function. Prefer a
 distinct C++ type per script-domain type so safe mode can enforce the distinction.
 
+The VM tracks the element type of lists populated by scripts. A type-changing `map` updates that
+type when it runs. A typed operation reports a mismatch when a branch skips the map or a list still
+contains values of a different type from a previous run. Call `context::create_lists()` to start a
+run with empty lists.
+
 Object values are compared (`==`, `!=`, `switch`, `is_in`, `remove_from`) with the type's
 `operator==` when it has one, and by their bytes otherwise — padding included, so a handle without
 `operator==` should have none. Types in registered signatures (results, scopes, arguments, iterator

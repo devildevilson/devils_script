@@ -726,8 +726,8 @@ private:
   script_resolver_t script_resolver;
   // Thunks of register_batch_* operations; read by the batch planner of every compile.
   std::vector<detail::batch_fold_binding> batch_folds;
-  template <auto f, typename HT, is_valid_t<HT> vf>
-  void add_batch_fold();
+  template <auto f, typename HT, is_valid_t<HT> vf, typename Register>
+  void register_with_batch_fold(Register register_scalar);
   // Tag registrations made by the built-in initialization routines.
   bool registering_builtins = false;
 };

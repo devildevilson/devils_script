@@ -544,6 +544,14 @@ void system::register_function(std::string name, std::vector<std::string> func_a
   auto arguments = detail::make_argument_info<F, info_first_argument>(func_args_names);
   const bool has_argument_names = !func_args_names.empty();
   const bool special_form = static_cast<bool>(init_f);
+  if (has_argument_names && !special_form) {
+    if (func_args_names.size() != arguments.size())
+      raise_error(std::format("Function '{}' requires a name for each of its {} arguments, got {} names", name, arguments.size(), func_args_names.size()));
+    for (auto arg = func_args_names.begin(); arg != func_args_names.end(); ++arg) {
+      if (arg->empty() || std::find(func_args_names.begin(), arg, *arg) != arg)
+        raise_error(std::format("Function '{}' requires non-empty, unique argument names", name));
+    }
+  }
 
   auto func = [func_args_names = std::move(func_args_names), init_f = std::move(init_f), registered_name = name]
     (emitter& e, const command_block& args) -> size_t
@@ -962,17 +970,24 @@ void system::register_operator(std::string name, const operator_props& propertie
 
 
 // Both call forms of `f` (function and operator thunks), in both safety modes.
-template <auto f, typename HT, is_valid_t<HT> vf>
-void system::add_batch_fold() {
+template <auto f, typename HT, is_valid_t<HT> vf, typename Register>
+void system::register_with_batch_fold(Register register_scalar) {
   using F = decltype(f);
   static_assert(detail::column_signature_v<F, HT>,
                 "A batch function takes at most 6 number, integer or bool operands (besides its scope) and returns one of them");
   const auto* const fold = detail::column_fold_of<f, HT, vf>();
   constexpr auto eff = on_effect_t<F, HT>(nullptr);
-  for (const function_t fp : {&userfunc<f, HT, vf, eff>, &userfunc_unsafe<f, HT, vf, eff>,
-                              &mathfunc<f, HT, vf>, &mathfunc_unsafe<f, HT, vf>}) {
-    const auto it = std::find_if(batch_folds.begin(), batch_folds.end(), [fp](const auto& b) { return b.scalar == fp; });
-    if (it == batch_folds.end()) batch_folds.push_back({fp, fold});
+  const auto previous = batch_folds.size();
+  try {
+    for (const function_t fp : {&userfunc<f, HT, vf, eff>, &userfunc_unsafe<f, HT, vf, eff>,
+                                &mathfunc<f, HT, vf>, &mathfunc_unsafe<f, HT, vf>}) {
+      const auto it = std::find_if(batch_folds.begin(), batch_folds.end(), [fp](const auto& b) { return b.scalar == fp; });
+      if (it == batch_folds.end()) batch_folds.push_back({fp, fold});
+    }
+    register_scalar();
+  } catch (...) {
+    batch_folds.resize(previous);
+    throw;
   }
 }
 
@@ -986,24 +1001,27 @@ void system::register_batch_function(std::string name, std::vector<std::string> 
 template <auto f, typename HT, is_valid_t<HT> vf>
   requires(valid_function_type<decltype(f)> && valid_stack_type_v<HT>)
 void system::register_batch_function(std::string name, std::vector<std::string> func_args_names) {
-  add_batch_fold<f, HT, vf>();
-  register_function<f, HT, on_effect_t<decltype(f), HT>(nullptr), vf>(std::move(name), std::move(func_args_names));
+  register_with_batch_fold<f, HT, vf>([&] {
+    register_function<f, HT, on_effect_t<decltype(f), HT>(nullptr), vf>(std::move(name), std::move(func_args_names));
+  });
 }
 
 template <auto f>
   requires(valid_function_type<decltype(f)>)
 void system::register_batch_operator(std::string name, const std::string_view& properties_as) {
   using scope_type = scope_t<decltype(f)>;
-  add_batch_fold<f, scope_type, &is_valid<scope_type>>();
-  register_operator<f, scope_type, &is_valid<scope_type>>(std::move(name), properties_as);
+  register_with_batch_fold<f, scope_type, &is_valid<scope_type>>([&] {
+    register_operator<f, scope_type, &is_valid<scope_type>>(std::move(name), properties_as);
+  });
 }
 
 template <auto f>
   requires(valid_function_type<decltype(f)>)
 void system::register_batch_operator(std::string name, const operator_props& properties) {
   using scope_type = scope_t<decltype(f)>;
-  add_batch_fold<f, scope_type, &is_valid<scope_type>>();
-  register_operator<f, scope_type, &is_valid<scope_type>>(std::move(name), properties);
+  register_with_batch_fold<f, scope_type, &is_valid<scope_type>>([&] {
+    register_operator<f, scope_type, &is_valid<scope_type>>(std::move(name), properties);
+  });
 }
 
 template<auto f, typename HT, is_valid_t<HT> vf>
@@ -1194,7 +1212,13 @@ void system::register_enum(F fn) {
     const auto val = std::invoke(fn, name);
     if (!val.has_value()) return std::nullopt;
     using underlying_t = std::underlying_type_t<enum_t>;
-    return static_cast<int64_t>(static_cast<underlying_t>(*val));
+    const auto underlying = static_cast<underlying_t>(*val);
+    if constexpr (sizeof(script_int_t) < sizeof(int64_t)) {
+      using wide_t = std::conditional_t<std::is_signed_v<underlying_t>, int64_t, uint64_t>;
+      if (!std::in_range<script_int_t>(static_cast<wide_t>(underlying)))
+        throw std::runtime_error(std::format("Enum literal '{}' is out of range for int{}", name, sizeof(script_int_t) * 8));
+    }
+    return static_cast<int64_t>(underlying);
   });
 }
 

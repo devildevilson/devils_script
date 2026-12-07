@@ -1,5 +1,75 @@
 #include "test_helpers.h"
 
+TEST_CASE("list element types follow executed maps and survive reuse") {
+  for (const bool safe : {true, false}) {
+    CAPTURE(safe);
+    ds::system sys;
+    if (!safe) sys.toggle_safety();
+    sys.init_basic_functions();
+    sys.init_math();
+    const auto script = sys.parse<double, void>("typed map", R"({
+      ctx:list:xs = { add_to = 42 }
+      select = {
+        { condition = ctx:arg:map_enabled, ctx:list:xs = { map = { this * 1.0 } }, 0.0 }
+        { 0.0 }
+      }
+      ctx:list:xs = { sum = this }
+    })");
+    ds::context ctx;
+    ctx.create_lists(&script);
+    ctx.set_arg(script.find_arg("map_enabled"), false);
+    CHECK_THROWS_WITH(script.process(&ctx), doctest::Contains("but holds"));
+
+    ctx.create_lists(&script);
+    ctx.set_arg(script.find_arg("map_enabled"), true);
+    script.process(&ctx);
+    CHECK(ctx.get_return<double>() == 42.0);
+    CHECK_THROWS_WITH(script.process(&ctx), doctest::Contains("but holds"));
+
+    ctx.create_lists(&script);
+    script.process(&ctx);
+    CHECK(ctx.get_return<double>() == 42.0);
+  }
+}
+
+TEST_CASE("list average stays finite when intermediate sums would overflow") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  for (const auto& [source, expected] : {
+    std::pair{"{ ctx:list:xs = { add_to = 1e308, add_to = 1e308, average = this, default = 0.0 } }", 1e308},
+    std::pair{"{ ctx:list:xs = { add_to = -1e308, add_to = -1e308, average = this, default = 0.0 } }", -1e308},
+    std::pair{"{ ctx:list:xs = { add_to = 1e308, add_to = 1e308, add_to = -1e308, average = this, default = 0.0 } }", 1e308 / 3.0},
+  }) {
+    CAPTURE(source);
+    const auto script = sys.parse<double, void>("average", source);
+    ds::context ctx;
+    ctx.create_lists(&script);
+    script.process(&ctx);
+    CHECK(ctx.get_return<double>() == doctest::Approx(expected));
+  }
+}
+
+TEST_CASE("execute returns a bound list with the element type produced by map") {
+  ds::system sys;
+  sys.init_basic_functions();
+  sys.init_math();
+  const auto mapper = sys.parse<void, void>("mapper", "ctx:list:xs = { add_to = 42, map = { this * 1.0 } }");
+  sys.set_script_resolver([&](std::string_view name) -> const ds::script_container* {
+    return name == "mapper" ? &mapper : nullptr;
+  });
+  const auto caller = sys.parse<double, void>("caller", "{ execute = { mapper, xs }, ctx:list:xs = { sum = this } }");
+  ds::context ctx;
+  ctx.create_lists(&caller);
+  caller.process(&ctx);
+  CHECK(ctx.get_return<double>() == 42.0);
+
+  CHECK_THROWS_WITH(caller.process(&ctx), doctest::Contains("but holds"));
+  REQUIRE(ctx.lists.size() == 1);
+  REQUIRE(ctx.lists.front().size() == 1);
+  CHECK(ctx.lists.front().front().get<double>() == 42.0);
+}
+
 TEST_CASE("on_effect callbacks") {
   SUBCASE("callback receives function name return value and arguments") {
     ds::system sys;

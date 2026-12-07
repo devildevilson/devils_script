@@ -89,10 +89,24 @@ std::string_view any_stack::type() const { return _type; }
 stack_element::view any_stack::view() const { return stack_element::view(_mem, type()); }
 
 void context::create_lists(const script_container* scr) {
-  lists.clear();
   // Reserve the subtree peak so nested calls preserve live list references.
-  lists.reserve(std::max(scr->max_lists, scr->lists.size()));
+  const auto capacity = std::max(scr->max_lists, scr->lists.size());
+  lists.reserve(capacity);
+  list_types.reserve(capacity);
+  lists.clear();
   lists.resize(scr->lists.size());
+  list_types.assign(scr->lists.size(), {});
+}
+
+std::string_view context::check_list_type(const size_t slot, const std::string_view expected) const {
+  const auto actual = list_types[slot];
+  if (actual.empty() || lists[slot].empty()) return expected;
+  if (!expected.empty() && !type_is_any_type(expected) && actual != expected) {
+    const auto message = std::format("List expects elements of type '{}', but holds '{}'", expected, actual);
+    if (current_script != nullptr) current_script->error_at(this, message);
+    throw std::runtime_error(message);
+  }
+  return actual;
 }
 
 static size_t rpn_block_direct_child_count(const system::rpn_conversion_ctx::block* data, const size_t size) {

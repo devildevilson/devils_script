@@ -5,6 +5,7 @@
 #include <cmath>
 #include <format>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -346,6 +347,21 @@ TEST_CASE("random preserves relative weights when their sum would overflow") {
       const auto expected = ctx.get_return<double>();
       large.process(&ctx);
       CHECK(ctx.get_return<double>() == expected);
+    }
+  }
+}
+
+TEST_CASE("random skips zero weights even when the positive weights are subnormal") {
+  for (const auto cfg : configs) {
+    auto sys = make(cfg);
+    const auto script = sys.parse<double, void>("pick", "random = { { weight = 0.0, 1.0 }, { weight = ctx:arg:w, 2.0 }, { weight = 0.0, 3.0 } }");
+    ds::context ctx;
+    ctx.set_arg(script.find_arg("w"), std::numeric_limits<double>::denorm_min());
+    for (uint64_t stream = 0; stream < 64; ++stream) {
+      CAPTURE(stream);
+      ctx.random_stream = stream;
+      script.process(&ctx);
+      CHECK(ctx.get_return<double>() == 2.0);
     }
   }
 }
@@ -991,6 +1007,15 @@ TEST_CASE("audit2 #36: f(...) and f{...} compile like f = {...}") {
 namespace {
 double named2(double base, double bonus) { return base * 10.0 + bonus; }
 double named3(double base, double bonus, double scale) { return (base * 10.0 + bonus) * scale; }
+}
+
+TEST_CASE("named argument registration requires a complete list of distinct names") {
+  auto sys = make(configs[0]);
+  CHECK_THROWS_WITH(sys.register_function<&named2>("named", {"base"}), doctest::Contains("a name for each of its 2 arguments"));
+  CHECK_THROWS_WITH(sys.register_function<&named2>("named", {"base", ""}), doctest::Contains("non-empty, unique argument names"));
+  CHECK_THROWS_WITH(sys.register_function<&named2>("named", {"base", "base"}), doctest::Contains("non-empty, unique argument names"));
+  sys.register_function<&named2>("named", {"base", "bonus"});
+  CHECK(run<double>(sys, "named(1.0, 2.0)") == 12.0);
 }
 
 TEST_CASE("named arguments: braces pass them by name, parentheses and `f = x` by position") {

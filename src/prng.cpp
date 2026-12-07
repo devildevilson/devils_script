@@ -1,5 +1,7 @@
 #include "devils_script/prng.h"
 
+#include <bit>
+
 #include "devils_script/type_traits.h"
 
 // Deterministic random state and mixing primitives for scripts.
@@ -17,9 +19,8 @@ static inline uint64_t rotl(const uint64_t x, int k) {
 }
 
 double prng_normalize(const uint64_t value) noexcept {
-  union { uint64_t i; double d; } u;
-  u.i = (UINT64_C(0x3FF) << 52) | (value >> 12);
-  return u.d - 1.0;
+  const uint64_t bits = (UINT64_C(0x3FF) << 52) | (value >> 12);
+  return std::bit_cast<double>(bits) - 1.0;
 }
 
 uint64_t mix(const uint64_t v1) noexcept {

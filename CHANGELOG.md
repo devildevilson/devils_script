@@ -4,6 +4,39 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `batch_input` now stores whether a binding supplies one value per context, and `context` tracks
+  the runtime element types of lists. Both public C++ layouts changed. Rebuild consumers when
+  updating the library.
+- Documented the `script_profile` lifetime contract. Keep profiled containers, including scripts
+  called through `execute`, alive at the same address until the profile is cleared or destroyed.
+  Clear the profile before recompiling a container in place.
+
+### Fixed
+
+- Column execution explicitly starts the lifetime of the typed array in each reused column slot.
+- `to_int` checks the range of `script_int_t` before converting, including with `DS_32BIT=ON`.
+- `batch_input::rows` rejects an empty span when the batch contains contexts. It previously treated
+  a null data pointer as a shared zero.
+- `random` rescales finite weights when their sum would overflow or is subnormal. It skips
+  zero-weight branches when any weight is positive and rejects infinite weights.
+- List operations check the element type after a conditional `map` and when a context is reused.
+  `execute` transfers the type along with a bound list.
+- List `average` switches to a running mean before its sum overflows.
+- Failed `register_batch_function` and `register_batch_operator` calls preserve the execution mode
+  of existing registrations.
+- Typed function registration rejects incomplete argument name lists and empty or duplicate names.
+- With `DS_32BIT=ON`, enum literals outside the script integer range are rejected, and the
+  disassembler decodes floating-point constants at the configured width.
+- `prng_normalize` uses `std::bit_cast<double>` to interpret the generated bits.
+- The equality registry takes ownership of a new table before publishing it to readers.
+- `describe()` excludes iterator and list callback commands from the caller's active profile.
+- `dump_registered_functions()` reports the correct fixed arity for functions with two named arguments.
+- The overload diagnostic test uses the compiler's spelling of the script integer type on GCC and Clang.
+
 ## [2.1.1] - 2026-12-07
 
 ### Added

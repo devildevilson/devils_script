@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -28,6 +29,8 @@ void check(const bool ok, const std::string& what) {
 
 int32_t counted() { return 3; }
 float halff() { return 0.5f; }
+enum class wide_enum : uint64_t { small = 3, large = UINT64_C(4294967299), all_bits = UINT64_MAX };
+int32_t read_enum(wide_enum value) { return value == wide_enum::small ? 3 : 0; }
 // Caller math opted into batching, declared with the host's own widths.
 float narrow_lerp(float a, float b, float t) noexcept { return a + (b - a) * t; }
 int32_t narrow_add(int32_t a, int32_t b) noexcept { return int32_t(uint32_t(a) + uint32_t(b) + 1u); }
@@ -51,6 +54,13 @@ ds::system make() {
   sys.init_math();
   sys.register_function<&counted>("counted");
   sys.register_function<&halff>("half");
+  sys.register_function<&read_enum>("read_enum");
+  sys.register_enum<wide_enum>([](std::string_view name) -> std::optional<wide_enum> {
+    if (name == "small") return wide_enum::small;
+    if (name == "large") return wide_enum::large;
+    if (name == "all_bits") return wide_enum::all_bits;
+    return std::nullopt;
+  });
   sys.register_function<&a_bag>("bag");
   sys.register_function<&bag_first>("first");
   sys.register_function_iter<&each_value>("each_value", { "value" });
@@ -121,6 +131,11 @@ int main() {
   expect_throws(sys, "2147483648");
   expect_throws(sys, "0x80000000");
   expect<float>(sys, "2147483648.0", 2147483648.0f);
+  expect<int32_t>(sys, "read_enum(small)", 3);
+  expect_throws(sys, "read_enum(large)");
+  expect_throws(sys, "read_enum(all_bits)");
+  const auto number = sys.parse<float, void>("literal", "1.5");
+  check(ds::disassemble(number).find("pushvalue 1.5\n") != std::string::npos, "disassemble prints the 32-bit floating-point literal");
 
   // Division leaves the integers here too, and coming back is explicit.
   expect<float>(sys, "7 / 2", 3.5f);

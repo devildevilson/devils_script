@@ -239,25 +239,44 @@ int64_t prepare_random_weights(const int64_t arg, context* ctx, const script_con
   const auto draw = int64_t(ctx->frame_base) + draw_slot;
   const auto end = draw + count + 1;
   auto& stack = ctx->stack;
-  script_float_t scale = 1;
+  bool rescale = false;
   script_float_t sum = 0;
   for (auto i = draw + 1; i < end; ++i) {
     const auto weight = stack.get<script_float_t>(i);
     if (weight >= std::numeric_limits<script_float_t>::max() - sum) {
-      // Keep the weights in proportion when their sum would overflow.
-      for (auto j = draw + 1; j < end; ++j) scale = std::max(scale, stack.get<script_float_t>(j));
+      rescale = true;
       break;
     }
     sum += weight;
   }
 
-  sum = 0;
-  for (auto i = draw + 1; i < end; ++i) {
-    sum += stack.get<script_float_t>(i) / scale;
-    stack.set(i, sum);
+  script_float_t scale = 1;
+  if (rescale || (sum > 0 && sum < std::numeric_limits<script_float_t>::min())) {
+    // Scale extreme weights so the total and the draw stay in the normal range.
+    scale = 0;
+    for (auto i = draw + 1; i < end; ++i) scale = std::max(scale, stack.get<script_float_t>(i));
+    sum = 0;
+    for (auto i = draw + 1; i < end; ++i) sum += stack.get<script_float_t>(i) / scale;
   }
-  stack.set(draw, stack.get<script_float_t>(draw) * sum);
+
+  const auto target = stack.get<script_float_t>(draw) * sum;
+  script_int_t selected = 0;  // An all-zero set keeps the first branch.
+  script_float_t cumulative = 0;
+  for (auto i = draw + 1; i < end; ++i) {
+    const auto weight = stack.get<script_float_t>(i);
+    if (weight == 0) continue;
+    cumulative += weight / scale;
+    selected = script_int_t(i - draw - 1);
+    if (target <= cumulative) break;
+  }
+  stack.set(draw, selected);
   return 0;
+}
+
+int64_t matches_random_branch(const int64_t arg, context* ctx, const script_container*) {
+  const auto [draw_slot, branch] = unpack2(arg);
+  ctx->stack.push(ctx->stack.get<script_int_t>(int64_t(ctx->frame_base) + draw_slot) == branch);
+  return 1;
 }
 }
 
@@ -347,15 +366,16 @@ static ignore_value ctx_set_as(arg_value) { return ignore_value{}; }
 
 static thisctxlist list(const thisctx&, const std::string_view&) { return thisctxlist{}; }
 static ignore_value add_to(const thisctxlist& l, const any_stack &val) {
+  l.ctx->check_list_type(l.idx, val.type());
   stack_element el;
   el.set(val.view());
   l.ctx->lists[l.idx].emplace_back(el);
+  l.ctx->list_types[l.idx] = val.type();
   return ignore_value{};
 }
 
 // List membership compares like `==` (and cmpeq2): floats within float_equality_epsilon and never NaN,
-// strings by content, objects with their operator== when they have one. List elements carry no tag of
-// their own; they have the list's type, which the parser has already matched to `val`.
+// strings by content, objects with their operator== when they have one.
 static bool list_element_equals(const stack_element& el, const any_stack& val) {
   const auto type = val.type();
   if (type == utils::type_name<script_float_t>())
@@ -372,11 +392,13 @@ static size_t list_find(const std::vector<stack_element>& list, const any_stack&
 }
 
 static bool is_in(const thisctxlist& l, const any_stack& val) {
+  l.ctx->check_list_type(l.idx, val.type());
   const auto& list = l.ctx->lists[l.idx];
   return list_find(list, val) < list.size();
 }
 
 static ignore_value remove_from(const thisctxlist& l, const any_stack& val) {
+  l.ctx->check_list_type(l.idx, val.type());
   auto& list = l.ctx->lists[l.idx];
   const size_t counter = list_find(list, val);
   if (counter < list.size()) list.erase(list.begin() + counter);   // an absent value removes nothing
@@ -408,13 +430,17 @@ static int64_t debug_trace(int64_t, context* ctx, const script_container* scr) {
 }
 // Append the callee's empty list frame.
 static int64_t list_frame_enter(int64_t arg, context* ctx, const script_container*) {
-  ctx->lists.resize(ctx->lists.size() + size_t(arg));
+  const auto size = ctx->lists.size() + size_t(arg);
+  ctx->list_types.reserve(size);
+  ctx->lists.resize(size);
+  ctx->list_types.resize(size);
   return 0;
 }
 
 // Drop the top `arg` list slots — the sub-script's list frame — once the call has returned.
 static int64_t list_frame_exit(int64_t arg, context* ctx, const script_container*) {
   ctx->lists.resize(ctx->lists.size() - size_t(arg));
+  ctx->list_types.resize(ctx->lists.size());
   return 0;
 }
 
@@ -422,7 +448,16 @@ static int64_t list_frame_exit(int64_t arg, context* ctx, const script_container
 // The callee slot is relative to the end of the list vector.
 static int64_t swap_bound_list(int64_t arg, context* ctx, const script_container*) {
   const auto [top_off, caller_index] = unpack2(arg);
-  std::swap(ctx->lists[ctx->lists.size() - size_t(top_off)], ctx->lists[size_t(caller_index) + ctx->list_base]);
+  const auto callee = ctx->lists.size() - size_t(top_off);
+  const auto caller = size_t(caller_index) + ctx->list_base;
+  std::swap(ctx->lists[callee], ctx->lists[caller]);
+  std::swap(ctx->list_types[callee], ctx->list_types[caller]);
+  return 0;
+}
+
+static int64_t check_native_list_type(const int64_t arg, context* ctx, const script_container* scr) {
+  const auto [slot, type] = unpack2(arg);
+  if (type >= 0) ctx->check_list_type(ctx->list_base + size_t(slot), scr->types[size_t(type)]);
   return 0;
 }
 
@@ -1276,14 +1311,14 @@ void system::init_basic_functions() {
     }
 
     scr->cmds.emplace_back(&prepare_random_weights, pack2(int32_t(stack_index), int32_t(weight_count)));
+    ctx->stack_types[stack_index] = utils::type_name<script_int_t>();
 
     std::string_view value_type = exp;
 
     size_t counter = 0;
     for (const auto& curblock : args.children()) {
-      const size_t curid = stack_index + ++counter;
-
-      sys->push_basic_function(ctx, scr, basicf::cmplesseqd2, pack2(int32_t(stack_index), int32_t(curid)));
+      scr->cmds.emplace_back(&matches_random_branch, pack2(int32_t(stack_index), int32_t(counter++)));
+      ctx->push<bool>();
       e.guarded_clause(end, true, [&]{
         const size_t stack_size = ctx->stack_types.size();
         const size_t start = scr->block_descs.size();
@@ -1734,6 +1769,7 @@ void system::init_basic_functions() {
         } else if (has_value_callback(kind)) {
           const auto [s, en, result_type] = compile_value_section(direct_body(op), callback_expected(kind));
           value_start = s; value_end = en;
+          if (input_type_at_op.empty()) input_type_at_op = scr->lists[index].type;
           if (kind == container::list_pipeline_kind::map) {
             if (type_is_ignore(result_type) || type_is_void(result_type)) sys->raise_error(std::format("List operation '{}' cannot map to '{}'", op.name(), result_type));
             scr->lists[index].type = result_type;
@@ -1787,7 +1823,16 @@ void system::init_basic_functions() {
     reject_if_iterated(nextblock.name());
     push_list_index_upvalue pliu(ctx, index);
     ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
+    auto expected = scr->lists[index].type;
+    const auto type_check = scr->cmds.size();
+    scr->cmds.emplace_back(&internal::check_native_list_type, pack2(int32_t(index), -1));
     sys->dispatch_node(ctx, scr, nextblock);
+    if (expected.empty()) expected = scr->lists[index].type;
+    if (!expected.empty()) {
+      auto type = std::find(scr->types.begin(), scr->types.end(), expected);
+      if (type == scr->types.end()) type = scr->types.insert(type, expected);
+      scr->cmds[type_check].arg = pack2(int32_t(index), int32_t(type - scr->types.begin()));
+    }
     sys->scope_exit(ctx, scr, 1);
 
     size_t counter = start;
