@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <new>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
@@ -52,6 +54,13 @@ struct packet_column {
     else if constexpr (std::is_same_v<T, script_int_t>) return integers;
     else return predicates;
   }
+
+  template <typename T>
+  auto& start_values() noexcept {
+    auto& storage = values<T>();
+    // A reused slot can change type. Start the array's lifetime without initializing its elements.
+    return *::new (static_cast<void*>(std::addressof(storage))) std::remove_reference_t<decltype(storage)>;
+  }
 };
 
 struct column_fold {
@@ -70,7 +79,7 @@ bool fold_columns(packet_column* columns, const uint8_t* operands, const uint8_t
                   [[maybe_unused]] const stack_element* scopes) noexcept {
   using fn = decltype(f);
   constexpr bool scoped = !utils::is_void_v<HT>;
-  auto& output = columns[dst].values<final_stack_el_t<utils::function_result_type<fn>>>();
+  auto& output = columns[dst].start_values<final_stack_el_t<utils::function_result_type<fn>>>();
   [[maybe_unused]] const auto inputs = std::tuple{columns[operands[I]].values<column_operand_t<fn, I + OFF>>().data()...};
   const auto body = [&]() -> bool {
     for (size_t i = 0; i < count; ++i) {

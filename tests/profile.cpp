@@ -17,6 +17,20 @@ void each_unit(const std::function<void(unit)>& value) {
   for (int64_t i = 1; i <= 4; ++i) value(unit{ i });
 }
 
+double sum_units(const std::function<double(unit)>& value) {
+  return value(unit{1}) + value(unit{2});
+}
+
+struct description_request {
+  const ds::container* script;
+  ds::context* context;
+  size_t entries = 0;
+};
+
+void inspect(description_request* request) {
+  request->script->describe(request->context, [&](const ds::container::description_entry&) { ++request->entries; });
+}
+
 ds::system make_system() {
   ds::system sys;
   sys.init_basic_functions();
@@ -85,6 +99,7 @@ TEST_CASE("profile: exact counts through iterator callbacks, conditions and exec
 TEST_CASE("profile: a plain run records nothing, a failed run leaves the context clean") {
   auto sys = make_system();
   const auto effects = sys.parse<void, void>("effects", "each_unit = { value = { hit = 2 } }");
+  const auto failing = sys.parse<double, void>("failing", "assert = { false }, 1.0");
   ds::script_profile profile;
   ds::context ctx;
   hits = 0;
@@ -92,10 +107,26 @@ TEST_CASE("profile: a plain run records nothing, a failed run leaves the context
   CHECK(hits == 20);
   CHECK(profile.counts(&effects).empty());
 
-  const auto failing = sys.parse<double, void>("failing", "assert = { false }, 1.0");
   ctx.clear();
   CHECK_THROWS(profile.process(failing, &ctx));
   CHECK(ctx.profile == nullptr);
   CHECK(ctx.current_script == nullptr);
   CHECK(profile.runs(&failing) == 1);
+}
+
+TEST_CASE("profile: a nested description does not count iterator callbacks") {
+  auto sys = make_system();
+  sys.register_function_iter<&sum_units>("sum_units", {"value"});
+  sys.register_function<&inspect>("inspect");
+  const auto observed = sys.parse<double, void>("observed", "sum_units = { value = { unit_id * 2.0 } }");
+  const auto caller = sys.parse<void, description_request*>("caller", "inspect");
+  ds::script_profile profile;
+  ds::context ctx;
+  description_request request{&observed, &ctx};
+  ctx.set_arg(0, &request);
+  profile.process(caller, &ctx);
+
+  CHECK(request.entries > 0);
+  CHECK(profile.runs(&caller) == 1);
+  CHECK(profile.counts(&observed).empty());
 }

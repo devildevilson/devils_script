@@ -304,7 +304,7 @@ TEST_CASE("audit2 #3: a value-producing switch has a default or fails loudly") {
   }
 }
 
-TEST_CASE("audit2 #4: random rejects a negative or NaN weight") {
+TEST_CASE("random rejects negative and non-finite weights") {
   for (const auto cfg : configs) {
     CAPTURE(cfg.safe);
     CAPTURE(cfg.optimize);
@@ -314,6 +314,7 @@ TEST_CASE("audit2 #4: random rejects a negative or NaN weight") {
       "random = { { weight = -1, 3.0 }, { weight = -2, 4.0 } }",
       "{ 100, random = { { weight = 1, 3.0 }, { weight = -2, 4.0 } } }",
       "random = { { weight = 0.0 / 0, 3.0 } }",
+      "random = { { weight = 1.0 / 0, 3.0 } }",
     }) {
       CAPTURE(source);
       const auto script = sys.parse<double, void>("s", source);
@@ -325,6 +326,27 @@ TEST_CASE("audit2 #4: random rejects a negative or NaN weight") {
     CHECK(run<double>(sys, "random = { { weight = 0, 3.0 }, { weight = 0, 4.0 } }") == 3.0);
     const double picked = run<double>(sys, "random = { { weight = 1, 3.0 }, { weight = 2, 4.0 } }");
     CHECK((picked == 3.0 || picked == 4.0));
+  }
+}
+
+TEST_CASE("random preserves relative weights when their sum would overflow") {
+  for (const auto cfg : configs) {
+    CAPTURE(cfg.safe);
+    CAPTURE(cfg.optimize);
+    auto sys = make(cfg);
+    sys.reseed(123);
+    const auto normal = sys.parse<double, void>("pick", "random = { { weight = 1.0, 3.0 }, { weight = 1.0, 4.0 } }");
+    sys.reseed(123);
+    const auto large = sys.parse<double, void>("pick", "random = { { weight = 1e308, 3.0 }, { weight = 1e308, 4.0 } }");
+    ds::context ctx;
+    for (uint64_t stream = 0; stream < 64; ++stream) {
+      CAPTURE(stream);
+      ctx.random_stream = stream;
+      normal.process(&ctx);
+      const auto expected = ctx.get_return<double>();
+      large.process(&ctx);
+      CHECK(ctx.get_return<double>() == expected);
+    }
   }
 }
 
@@ -991,6 +1013,12 @@ TEST_CASE("named arguments: braces pass them by name, parentheses and `f = x` by
     CHECK(run<int64_t>(sys, "idn(4)") == 4);
     CHECK(run<int64_t>(sys, "idn{ v = 4 }") == 4);
 
+    const auto registry = sys.dump_registered_functions(ds::system::dump_format::json);
+    const auto named = registry.find("\"name\":\"named2\"");
+    REQUIRE(named != std::string::npos);
+    const auto entry = std::string_view(registry).substr(named, registry.find('\n', named) - named);
+    CHECK(entry.find("\"variadic\":false") != std::string_view::npos);
+
     const auto fails = [&](const char* source, const char* message) {
       CAPTURE(source);
       CHECK_THROWS_WITH(((void)sys.parse<double, void>("s", source)), doctest::Contains(message));
@@ -1023,7 +1051,8 @@ TEST_CASE("overload resolution reports the script's error, not the overloads of 
   CHECK(message.operator()<double>("max(1.0, other)") ==
         std::format("@ 1:10: Could not parse argument 1 for function 'max': function expects 'double', but got '{}'", ds::utils::type_name<big*>()));
   // Only a wrong type left: that is the error.
-  CHECK(message.operator()<int64_t>("big_id + named2(1.0, 2.0)") == "@ 1:10: 'named2' returns 'double', which cannot be converted to expected type 'long int'");
+  CHECK(message.operator()<int64_t>("big_id + named2(1.0, 2.0)") ==
+        std::format("@ 1:10: 'named2' returns 'double', which cannot be converted to expected type '{}'", ds::utils::type_name<ds::script_int_t>()));
 }
 
 TEST_CASE("a condition that guards nothing is an error") {

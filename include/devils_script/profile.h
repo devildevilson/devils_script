@@ -18,7 +18,9 @@
 //
 // The plain process() has no profiling code; callbacks and `execute`, which are costly anyway,
 // check context::profile once per call. process_batch() and describe() are not profiled. A profile
-// belongs to one context at a time.
+// belongs to one context at a time. Keep every profiled container, including scripts called through
+// `execute`, alive at the same address until the profile is destroyed or cleared. Call clear()
+// before recompiling a container in place so counts refer to the source that produced them.
 
 namespace devils_script {
 

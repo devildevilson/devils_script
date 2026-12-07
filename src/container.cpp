@@ -136,8 +136,9 @@ void script_container::process_batch(std::span<context* const> contexts, std::sp
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto& in = inputs[i];
     if (in.slot >= saved.size()) throw std::invalid_argument(std::format("batch input #{} binds saved slot {}, the script has {}", i, in.slot, saved.size()));
-    if (in.values != nullptr && in.count < contexts.size())
-      throw std::invalid_argument(std::format("batch input #{} has {} values for {} contexts", i, in.count, contexts.size()));
+    const size_t row_count = in.values != nullptr ? in.count : 0;
+    if (in.has_rows() && row_count < contexts.size())
+      throw std::invalid_argument(std::format("batch input #{} has {} values for {} contexts", i, row_count, contexts.size()));
     for (size_t j = 0; j < i; ++j) {
       if (inputs[j].slot == in.slot) throw std::invalid_argument(std::format("saved slot {} is bound twice", in.slot));
     }
@@ -355,6 +356,7 @@ void container::describe(context* ctx, const description_callback_t& fn) const {
   // A top-level run on a private copy with a clean frame, and the list slots and stack room the script
   // needs, whatever state the caller's context is in.
   context work = *ctx;
+  work.profile = nullptr;
   work.current_script = this;
   work.current_index = 0;
   work.frame_base = work.arg_base = work.saved_base = work.list_base = 0;

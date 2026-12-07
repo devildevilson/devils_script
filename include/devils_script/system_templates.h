@@ -542,6 +542,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
   using F = decltype(f);
   constexpr size_t info_first_argument = size_t(!utils::is_void_v<std::remove_cvref_t<HT>> && is_not_member_function<F>);
   auto arguments = detail::make_argument_info<F, info_first_argument>(func_args_names);
+  const bool has_argument_names = !func_args_names.empty();
   const bool special_form = static_cast<bool>(init_f);
 
   auto func = [func_args_names = std::move(func_args_names), init_f = std::move(init_f), registered_name = name]
@@ -811,7 +812,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
   detail::record_signature_equality<F>();
   command_data mcd{
     name, stn, utils::type_name<ret_type>(), detail::make_argument_type_list<F, first_argument_index>(), utils::make_function_sig_string<F>(),
-    15, unlimited_args ? INT32_MAX : int32_t(args_count), command_data::associativity::right, parse_ftype,
+    15, unlimited_args && !has_argument_names ? INT32_MAX : int32_t(args_count), command_data::associativity::right, parse_ftype,
     std::move(func),
     utils::is_void_v<ret_type> ? container::description_node_kind::effect : container::description_node_kind::function
   };

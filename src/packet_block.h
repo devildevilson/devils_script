@@ -418,8 +418,8 @@ inline bool run_packet_block(const packet_block& block, const script_container& 
     const bool arguments = op.source == column_source::argument;
     const batch_input* input = !arguments && bound != nullptr ? bound->find(size_t(op.scalar.arg)) : nullptr;
     return visit_column(op.kind, [&]<typename T> {
-      auto& column = columns[op.dst].values<T>();
       if (input != nullptr && input->kind != input_kind_of<T>) return false;   // the scalar read reports the type
+      auto& column = columns[op.dst].start_values<T>();
       for (size_t i = 0; i < count; ++i) {
         if (input != nullptr && !bound->materialized.test(rows[i])) {
           column[i] = input->value<T>(rows[i]);
@@ -443,12 +443,12 @@ inline bool run_packet_block(const packet_block& block, const script_container& 
         break;
       case column_source::constant:
         visit_column(op.kind, [&]<typename T> {
-          std::fill_n(columns[op.dst].values<T>().begin(), count, column_constant<T>(op.scalar.arg));
+          std::fill_n(columns[op.dst].start_values<T>().begin(), count, column_constant<T>(op.scalar.arg));
         });
         break;
       case column_source::chance: {
         const auto site = std::bit_cast<uint64_t>(op.scalar.arg);
-        auto& values = columns[op.dst].numbers;
+        auto& values = columns[op.dst].start_values<script_float_t>();
         for (size_t i = 0; i < count; ++i) {
           values[i] = chance_value(active[i]->prng_state, site, script.prng_state, active[i]->random_stream);
         }

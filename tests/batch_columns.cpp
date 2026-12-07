@@ -351,6 +351,10 @@ TEST_CASE("bound batch inputs behave like values written with set_saved") {
   CHECK_THROWS_WITH(script.process_batch(pair_rows, outside), doctest::Contains("binds saved slot"));
   const std::array short_rows{ds::batch_input::rows<double>(px, std::span(xs).first(1))};
   CHECK_THROWS_WITH(script.process_batch(pair_rows, short_rows), doctest::Contains("has 1 values for 2 contexts"));
+  const std::array empty_rows{ds::batch_input::rows<double>(px, std::span<const double>{})};
+  CHECK_THROWS_WITH(script.process_batch(pair_rows, empty_rows), doctest::Contains("has 0 values for 2 contexts"));
+  CHECK_THROWS_WITH(script.process_batch(pair_rows, empty_rows, ds::batch_order::ordered), doctest::Contains("has 0 values for 2 contexts"));
+  CHECK_NOTHROW(script.process_batch(std::span<ds::context* const>{}, empty_rows));
 }
 
 namespace {

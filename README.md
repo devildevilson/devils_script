@@ -261,7 +261,7 @@ with scalar/vector overloads and explicit conversion rules.
 - Prefix, postfix, binary, and literal custom operators through `register_operator`.
 - Arithmetic, comparison, boolean, trigonometric, and numeric builtins via `init_math()`.
 - Block forms such as `value_or`, `select`, `sequence`, `switch` (a last case without `value` is the
-  default), and weighted `random`.
+  default), and weighted `random`. Random weights must be finite and non-negative.
 - Iterator registration with named subblocks through `register_function_iter`.
 - Context values through `ctx_save`, `ctx_save_as`, and `ctx:saved:name`.
 - Script arguments through `ctx:arg:name`, `ctx_set`, and `ctx_set_as`.
@@ -567,6 +567,10 @@ rewards: 1000 runs
 interpreter's work on that line. The counts are exact; time is left to the caller around whole runs,
 since one command costs less than reading a clock. The plain `process()` carries no profiling code;
 `process_batch()` and `describe()` are not profiled.
+
+Keep every profiled container, including scripts called through `execute`, alive at the same address
+until the profile is destroyed or cleared. Call `profile.clear()` before recompiling a container in
+place so the counts refer to the source that produced them.
 
 ## Benchmarks
 

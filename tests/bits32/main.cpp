@@ -126,6 +126,10 @@ int main() {
   expect<float>(sys, "7 / 2", 3.5f);
   expect<float>(sys, "counted / 2", 1.5f);
   expect<int32_t>(sys, "to_int = { 7 / 2 }", 3);
+  expect<int32_t>(sys, "to_int(-2147483648.0)", min32);
+  expect<int32_t>(sys, "to_int(2147483520.0)", 2147483520);
+  expect_throws(sys, "to_int(2147483648.0)");
+  expect_throws(sys, "to_int(-2147483904.0)");
   expect_throws(sys, "7 / 2");
 
   // Mixed operands convert the integer side, and comparisons do not narrow the float side.

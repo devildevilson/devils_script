@@ -63,9 +63,13 @@ struct batch_input {
   enum class value_kind : uint8_t { number, integer, predicate };
   size_t slot = 0;
   value_kind kind = value_kind::number;
-  const void* values = nullptr;   // nullptr: `shared` for every context
+  const void* values = nullptr;
   size_t count = 0;
   union { script_float_t number; script_int_t integer; bool predicate; } shared{};
+  bool per_context = false;
+
+  // An empty row span may have a null data pointer. Directly supplied non-null buffers also bind rows.
+  bool has_rows() const noexcept { return per_context || values != nullptr; }
 
   template <typename T> requires(std::is_same_v<T, script_float_t> || std::is_same_v<T, script_int_t> || std::is_same_v<T, bool>)
   static batch_input rows(const size_t slot, const std::span<const T> values) noexcept {
@@ -74,6 +78,7 @@ struct batch_input {
     in.kind = kind_of<T>();
     in.values = values.data();
     in.count = values.size();
+    in.per_context = true;
     return in;
   }
   template <typename T> requires(std::is_same_v<T, script_float_t> || std::is_same_v<T, script_int_t> || std::is_same_v<T, bool>)
@@ -88,7 +93,7 @@ struct batch_input {
   }
   template <typename T>
   T value(const size_t row) const noexcept {
-    if (values != nullptr) return static_cast<const T*>(values)[row];
+    if (has_rows()) return static_cast<const T*>(values)[row];
     if constexpr (std::is_same_v<T, script_float_t>) return shared.number;
     else if constexpr (std::is_same_v<T, script_int_t>) return shared.integer;
     else return shared.predicate;

@@ -91,7 +91,9 @@ static script_float_t rawdec(const script_float_t val1) noexcept { return val1 -
 static script_float_t rawinv(const script_float_t val1) noexcept { return 1.0 / val1; }
 // Keep narrowing explicit. Division always returns a float.
 static script_int_t rawtoint(const script_float_t val1) {
-  if (!(val1 >= -9223372036854775808.0 && val1 < 9223372036854775808.0))
+  constexpr auto lower = static_cast<script_float_t>(std::numeric_limits<script_int_t>::min());
+  // The power-of-two upper bound is exact in either float width and exclusive.
+  if (!(val1 >= lower && val1 < -lower))
     throw std::runtime_error(std::format("'to_int' cannot represent {} as an integer", val1));
   return script_int_t(val1);
 }
@@ -227,7 +229,34 @@ int64_t switch_no_match(int64_t, context* ctx, const script_container* scr) {
 // Reject weights that would make selection fail.
 int64_t check_random_weight(int64_t, context* ctx, const script_container* scr) {
   const auto weight = ctx->stack.get<script_float_t>(-1);
-  if (!(weight >= script_float_t(0))) scr->error_at(ctx, std::format("'random' weight must be a non-negative number, got {}", weight));
+  if (!std::isfinite(weight) || weight < script_float_t(0))
+    scr->error_at(ctx, std::format("'random' weight must be a non-negative number with finite value, got {}", weight));
+  return 0;
+}
+
+int64_t prepare_random_weights(const int64_t arg, context* ctx, const script_container*) {
+  const auto [draw_slot, count] = unpack2(arg);
+  const auto draw = int64_t(ctx->frame_base) + draw_slot;
+  const auto end = draw + count + 1;
+  auto& stack = ctx->stack;
+  script_float_t scale = 1;
+  script_float_t sum = 0;
+  for (auto i = draw + 1; i < end; ++i) {
+    const auto weight = stack.get<script_float_t>(i);
+    if (weight >= std::numeric_limits<script_float_t>::max() - sum) {
+      // Keep the weights in proportion when their sum would overflow.
+      for (auto j = draw + 1; j < end; ++j) scale = std::max(scale, stack.get<script_float_t>(j));
+      break;
+    }
+    sum += weight;
+  }
+
+  sum = 0;
+  for (auto i = draw + 1; i < end; ++i) {
+    sum += stack.get<script_float_t>(i) / scale;
+    stack.set(i, sum);
+  }
+  stack.set(draw, stack.get<script_float_t>(draw) * sum);
   return 0;
 }
 }
@@ -1221,13 +1250,11 @@ void system::init_basic_functions() {
     }
 
     auto end = e.make_label();   // a chosen weighted branch jumps past the rest
-    std::vector<size_t> values_indicies;
-
     const auto val = ctx->gen_value();
     const size_t chance_index = sys->push_basic_function(ctx, scr, basicf::chance, std::bit_cast<int64_t>(val));
     if (chance_index > INT32_MAX) sys->raise_error("wtf");
     const size_t stack_index = ctx->stack_types.size() - 1;
-    size_t last_index = stack_index;
+    size_t weight_count = 0;
 
     {
       for (const auto& curblock : args.children()) {
@@ -1240,30 +1267,21 @@ void system::init_basic_functions() {
         const auto cd = wnode.find(custom_description_constant);
         sys->setup_block_description(ctx, scr, wnode.name(), sys->static_string_arg(cd, custom_description_constant), start);
 
-        if (last_index == ctx->stack_types.size() - 1) sys->raise_error(std::format("No new values on stack after 'weight' node computation?"));
+        if (ctx->stack_types.size() != stack_index + weight_count + 2)
+          sys->raise_error("'random' weight must produce one value");
         sys->convert_top_to(ctx, scr, utils::type_name<script_float_t>(), "'random' weight");
         scr->cmds.push_back(container::command(&check_random_weight, INT64_C(0)));
-        const size_t weight_index = ctx->stack_types.size() - 1;
-
-        if (values_indicies.size() > 0) {
-          sys->push_basic_function(ctx, scr, basicf::sumsetstack, pack2(int32_t(weight_index), int32_t(last_index)));
-        }
-
-        values_indicies.push_back(weight_index);
-        last_index = weight_index;
+        ++weight_count;
       }
     }
 
-    sys->push_basic_function(ctx, scr, basicf::mulsetstack, pack2(int32_t(stack_index), int32_t(last_index)));
+    scr->cmds.emplace_back(&prepare_random_weights, pack2(int32_t(stack_index), int32_t(weight_count)));
 
     std::string_view value_type = exp;
 
     size_t counter = 0;
     for (const auto& curblock : args.children()) {
-      const size_t arg_index = counter;
-      counter += 1;
-
-      const size_t curid = values_indicies[arg_index];
+      const size_t curid = stack_index + ++counter;
 
       sys->push_basic_function(ctx, scr, basicf::cmplesseqd2, pack2(int32_t(stack_index), int32_t(curid)));
       e.guarded_clause(end, true, [&]{
@@ -1285,8 +1303,11 @@ void system::init_basic_functions() {
     e.bind(end);
 
     // Erase temporary weights from the highest stack index down to keep lower indexes valid.
-    std::reverse(values_indicies.begin(), values_indicies.end());
-    for (const auto id : values_indicies) { sys->push_basic_function(ctx, scr, basicf::erase, id); ctx->erase(id); }
+    for (size_t i = weight_count; i > 0; --i) {
+      const size_t id = stack_index + i;
+      sys->push_basic_function(ctx, scr, basicf::erase, id);
+      ctx->erase(id);
+    }
     sys->push_basic_function(ctx, scr, basicf::erase, stack_index);
     ctx->erase(stack_index);
 
