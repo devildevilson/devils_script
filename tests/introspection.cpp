@@ -293,12 +293,13 @@ TEST_CASE("Description golden (partial evaluation)") {
   SUBCASE("ctx_save + division") {
     const std::string expected = std::format(
       "'ADD' value: '0.0606061' scope: 'handle<person>'\n"
-      "  'this' value: '0.0606061' scope: 'handle<person>'\n"
+      "  'this' value: 'handle<person>' scope: 'handle<person>'\n"
       "    'living_in' value: '{1}' scope: 'handle<person>'\n"
-      "      'ctx_save' value: '{1}' scope: '{1}'\n"
-      "        'each_notable_person' value: '33' scope: '{1}'\n"
-      "          'value' value: 'no value' scope: 'no scope'\n"
-      "            'age' value: 'no value' scope: 'no scope'\n"
+      "      'ctx_save' value: 'no value' scope: '{1}'\n"
+      "        'val1' value: '33' scope: '{1}'\n"
+      "          'each_notable_person' value: '33' scope: '{1}'\n"
+      "            'value' value: 'no value' scope: 'no scope'\n"
+      "              'age' value: 'no value' scope: 'no scope'\n"
       "      '/' value: '0.0606061' scope: '{1}'\n"
       "        'notable_people_count' value: '2' scope: '{1}'\n"
       "        'ctx' value: '33' scope: '{1}'\n"
@@ -313,16 +314,17 @@ TEST_CASE("Description golden (partial evaluation)") {
   SUBCASE("ctx_save object + filter") {
     const std::string expected = std::format(
       "'ADD' value: '13' scope: 'handle<person>'\n"
-      "  'ctx_save' value: 'handle<person>' scope: 'handle<person>'\n"
-      "    'this' value: 'handle<person>' scope: 'handle<person>'\n"
-      "  'this' value: '13' scope: 'handle<person>'\n"
+      "  'ctx_save' value: 'no value' scope: 'handle<person>'\n"
+      "    'cur_player' value: 'handle<person>' scope: 'handle<person>'\n"
+      "      'this' value: 'handle<person>' scope: 'handle<person>'\n"
+      "  'this' value: 'handle<person>' scope: 'handle<person>'\n"
       "    'living_in' value: '{1}' scope: 'handle<person>'\n"
       "      'each_notable_person' value: '13' scope: '{1}'\n"
       "        'filter' value: 'no value' scope: 'no scope'\n"
       "          '!=' value: 'no value' scope: 'no scope'\n"
       "            'this' value: 'no value' scope: 'no scope'\n"
-      "            'ctx' value: 'no value' scope: 'no scope'\n"
-      "              'saved' value: 'no value' scope: 'no scope'\n"
+      "            'ctx' value: 'handle<person>' scope: 'no scope'\n"
+      "              'saved' value: 'handle<person>' scope: 'no scope'\n"
       "        'value' value: 'no value' scope: 'no scope'\n"
       "          'age' value: 'no value' scope: 'no scope'\n",
       ds::utils::type_name<country*>(), ds::utils::type_name<city*>());

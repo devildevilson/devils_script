@@ -105,9 +105,9 @@ void system::optimize_commands(parse_ctx& pctx, container& scr) const {
     keep[cmd] = 0;
     keep[unwind] = 0;
     for (auto& bd : scr.block_descs) {
-      if (bd.scope_index != push.scope_slot) continue;
       if (bd.cmd_start < cmd || bd.cmd_index > unwind) continue;
-      bd.scope_index = -1;
+      if (bd.scope_index == push.scope_slot) bd.scope_index = -1;
+      if (bd.stack_size > size_t(push.scope_slot)) bd.stack_size -= 1;
     }
   }
 

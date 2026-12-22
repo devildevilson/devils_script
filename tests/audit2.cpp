@@ -717,7 +717,7 @@ TEST_CASE("audit2 #26 #27: execute recursion and argument frames are bounded") {
   }
 }
 
-TEST_CASE("audit2 #30: describe() stops at a failing command") {
+TEST_CASE("audit2 #30: describe() past a failing command") {
   for (const auto cfg : configs) {
     CAPTURE(cfg.safe);
     CAPTURE(cfg.optimize);
@@ -725,13 +725,18 @@ TEST_CASE("audit2 #30: describe() stops at a failing command") {
     const auto script = sys.parse<double, void>("s", "{ 2.0 * boom, idi(3) * 1.5 }");
     ds::context ctx;
     std::vector<std::string> failed;
-    // Used to go on without boom's result: the `*` read a slot below the stack (unsafe), and the
-    // second row was described from the wrong values.
+    double idi_value = 0.0;
+    bool idi_applies = true;
     script.describe(&ctx, [&](const ds::container::description_entry& e) {
       if (!e.error.empty()) failed.emplace_back(e.name);
+      if (e.name != "idi") return;
+      idi_value = double(e.value.get<ds::script_int_t>());
+      idi_applies = e.applies != ds::container::description_applies::no;
     });
-    CHECK(std::find(failed.begin(), failed.end(), "boom") != failed.end());
-    CHECK(std::find(failed.begin(), failed.end(), "idi") != failed.end());   // after the failure: not evaluated
+    CHECK(failed == std::vector<std::string>{ "ADD", "*", "boom" });
+    // The script does not get there, but the row still has its own value.
+    CHECK(idi_value == 3.0);
+    CHECK_FALSE(idi_applies);
   }
 }
 

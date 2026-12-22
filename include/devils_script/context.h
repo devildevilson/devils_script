@@ -120,11 +120,10 @@ struct context {
   const script_container* entering_script = nullptr;
   std::function<void(const std::string&)> trace;
 
-  // Internal evaluation mode propagated through script callbacks and execute.
+  // Set while container::describe runs on this (private) context: effects are skipped, script callbacks
+  // and `execute` report to the walker.
   bool describing = false;
-  struct description_unavailable : std::runtime_error {
-    description_unavailable() : std::runtime_error("execute is unavailable during describe") {}
-  };
+  detail::describer* describer = nullptr;
   any_stack _return_value;
 
   std::vector<std::vector<stack_element>> lists;

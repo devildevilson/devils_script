@@ -133,7 +133,7 @@ size_t system::parse_args(
   const auto curfname = ctx->function_names.back();
 
   if (block.empty()) return offset;
-  if (command_block cb(block, offset); cb.name() == custom_description_constant) {
+  if (command_block cb(block, offset); cb.name() == custom_description_constant || (func_args_names.empty() && condition_consumed(ctx, cb))) {
     return parse_args<Arg>(ctx, scr, block, offset + cb.size(), index, func_args_names, fn);
   }
 
@@ -304,7 +304,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
 
   if (!override_func.empty()) override_lvalue = override_func;
 
-  const size_t start = scr->block_descs.size();
+  const auto start = begin_description(ctx, scr, block);
 
   if constexpr (is_optional) {
     using cur_t = std::remove_cvref_t<utils::optional_value_t<cur_arg_type>>;
@@ -337,7 +337,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
     const auto cd = block.find(custom_description_constant);
     const auto cd_str = static_string_arg(cd, custom_description_constant);
     const auto tok = block.name() == "__empty_lvalue" ? override_lvalue : block.name();
-    setup_block_description(ctx, scr, tok, cd_str, start, SIZE_MAX, container::description_node_kind::argument);
+    setup_block_description(ctx, scr, tok, cd_str, start, container::description_node_kind::argument);
   }
 
   if constexpr (std::is_fundamental_v<value_arg_type>) {
@@ -424,7 +424,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
 
   if (override_block_behaviour != basicf::invalid) local_override_block_behaviour = override_block_behaviour;
 
-  const size_t start = scr->block_descs.size();
+  const auto start = begin_description(ctx, scr, block);
 
   if constexpr (is_optional) {
     using cur_t = std::remove_cvref_t<utils::optional_value_t<cur_arg_type>>;
@@ -457,7 +457,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
     const auto cd = block.find(custom_description_constant);
     const auto cd_str = static_string_arg(cd, custom_description_constant);
     const auto tok = block.name();
-    setup_block_description(ctx, scr, tok, cd_str, start, SIZE_MAX, container::description_node_kind::argument);
+    setup_block_description(ctx, scr, tok, cd_str, start, container::description_node_kind::argument);
   }
 
   if constexpr (std::is_fundamental_v<value_arg_type>) {
@@ -512,8 +512,21 @@ void system::setup_type_conversion(parse_ctx* ctx, container* scr) const {
 
 template <auto f, typename HT, is_valid_t<HT> vf>
   requires(valid_function_type<decltype(f)> && valid_stack_type_v<HT>)
-void system::emit_call_instruction(parse_ctx*, container* scr, function_t safe, function_t unsafe, const int64_t scope_index) const {
-  scr->cmds.push_back(container::command(safety() ? safe : unsafe, scope_index));
+void system::emit_call_instruction(parse_ctx*, container* scr, function_t safe, function_t unsafe, const int64_t scope_index, const bool named) const {
+  using F = decltype(f);
+  using ret_type = std::remove_cvref_t<utils::function_result_type<F>>;
+  constexpr bool scoped = !utils::is_void_v<HT>;
+  const auto fp = safety() ? safe : unsafe;
+  scr->cmds.push_back(container::command(fp, scope_index));
+  scr->note_call({
+    .fp = fp,
+    .operands = uint8_t(utils::function_arguments_count<F> - size_t(scoped && is_not_member_function<F>)),
+    .named = named,
+    .pushes = !utils::is_void_v<ret_type> && !std::is_same_v<ret_type, ignore_value>,
+    .scoped = scoped,
+    .list = std::is_same_v<std::remove_cvref_t<HT>, internal::thisctxlist>,
+    .check = &detail::check_call<f, HT, vf>
+  });
 }
 
 template <typename RetT>
@@ -619,6 +632,8 @@ void system::register_function(std::string name, std::vector<std::string> func_a
         const size_t prev_index = ctx->unlimited_func_index;
         ctx->unlimited_func_index = ctx->function_names.size() - 1;
 
+        // A skipped `?=` term is a zero among numbers. Other types have none: the term is left out.
+        const auto leaves_invalid = [](const command_block& child) { return !std::is_fundamental_v<first_argument> && child.nullable(); };
         bool conditional_arithmetic_fold = false;
         // By the registered name: inside a callback curfname is the callback's ("value").
         if (func_args_names.empty() && (registered_name == "ADD" || registered_name == "MUL")) {
@@ -629,7 +644,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
           while (scan_offset < args.size() && !conditional_arithmetic_fold) {
             const command_block child(args, scan_offset);
             scan_offset += child.size();
-            conditional_arithmetic_fold = !is_ignored_argument(child.name()) && !child.find("condition").empty();
+            conditional_arithmetic_fold = !is_ignored_argument(child.name()) && (!child.find("condition").empty() || leaves_invalid(child));
           }
         }
 
@@ -676,7 +691,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
             }
 
             const size_t next_size = sys->parse_arg<first_argument>(ctx, scr, child, index, std::string_view(), std::string_view(), std::string(), nullptr);
-            if (delegated && next_size != 0 && !ctx->is_ignore()) {
+            if ((delegated || leaves_invalid(child)) && next_size != 0 && !ctx->is_ignore()) {
               scr->cmds.push_back(container::command(&jumpinvalid, INT64_C(0)));
               e.mark(skip_child, scr->cmds.size() - 1);
               skip_child_used = true;
@@ -694,7 +709,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
 
             // For an effect, push its name on top of the two fold operands so on_effect can read it.
             if constexpr (fn_is_set<eff>) sys->emit_command_name(ctx, scr, curfname);
-            sys->emit_call_instruction<f, HT, vf>(ctx, scr, &userfunc<f, HT, vf, eff>, &userfunc_unsafe<f, HT, vf, eff>, scope_index);
+            sys->emit_call_instruction<f, HT, vf>(ctx, scr, &userfunc<f, HT, vf, eff>, &userfunc_unsafe<f, HT, vf, eff>, scope_index, fn_is_set<eff>);
             sys->apply_call_stack_effect<ret_type>(ctx, fn_is_set<eff> ? 3 : 2);
             if (skip_child_used) e.bind(skip_child);
             ++index;
@@ -712,7 +727,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
 
             // For an effect, push its name on top of the two fold operands so on_effect can read it.
             if constexpr (fn_is_set<eff>) sys->emit_command_name(ctx, scr, curfname);
-            sys->emit_call_instruction<f, HT, vf>(ctx, scr, &userfunc<f, HT, vf, eff>, &userfunc_unsafe<f, HT, vf, eff>, scope_index);
+            sys->emit_call_instruction<f, HT, vf>(ctx, scr, &userfunc<f, HT, vf, eff>, &userfunc_unsafe<f, HT, vf, eff>, scope_index, fn_is_set<eff>);
             sys->apply_call_stack_effect<ret_type>(ctx, fn_is_set<eff> ? 3 : 2);
           });
 
@@ -735,7 +750,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
         const size_t stack_size_with_args = ctx->stack_types.size();
         // For an effect, push its name on top of the args so on_effect can read it as a stack value.
         if constexpr (fn_is_set<eff>) sys->emit_command_name(ctx, scr, curfname);
-        sys->emit_call_instruction<f, HT, vf>(ctx, scr, &userfunc<f, HT, vf, eff>, &userfunc_unsafe<f, HT, vf, eff>, scope_index);
+        sys->emit_call_instruction<f, HT, vf>(ctx, scr, &userfunc<f, HT, vf, eff>, &userfunc_unsafe<f, HT, vf, eff>, scope_index, fn_is_set<eff>);
 
         if constexpr (std::is_same_v<scope_type, internal::thisctxlist>) {
           if (ctx->list_index_upvalue == SIZE_MAX) sys->raise_error(std::format("Trying to use list function '{}' without list context on stack", curfname));
@@ -751,7 +766,7 @@ void system::register_function(std::string name, std::vector<std::string> func_a
         const size_t stack_size = stack_size_with_args - args_count; // size after consuming args, before the result push
         if constexpr (uftype == user_function_type::object) {
           // Compile remaining children in the returned scope.
-          if (offset < args.size() && offset == 1) { // no args
+          if (offset < args.size() && (offset == 1 || args_count == 0)) { // no args; a description may have moved the offset
             ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
             constexpr bool supports_nullable = !utils::is_void_v<ret_type> && !std::is_same_v<ret_type, ignore_value> && !is_typeless_v<ret_type>;
             const bool nullable = supports_nullable && args.nullable();
@@ -760,13 +775,14 @@ void system::register_function(std::string name, std::vector<std::string> func_a
             if constexpr (supports_nullable) if (nullable) {
               constexpr function_t guard = &detail::nullable_scope_guard<ret_type, &is_valid<ret_type>>;
               scr->cmds.push_back(container::command(guard, INT64_C(0)));
+              scr->note_call({ .fp = guard, .type = container::call_info::kind::guard });
             }
             sys->fold_block(ctx, scr, args, basicf::invalid);
             sys->scope_exit(ctx, scr, 1);
             if (nullable) {
               // A skipped call stands in for whatever the body leaves - nothing for an effect body.
               const bool body_has_value = ctx->stack_types.size() >= with_scope && !ctx->is_ignore();
-              const int32_t mode = body_has_value ? nullable_guard_mode(ctx->expected_type) : nullable_guard_none;
+              const int32_t mode = body_has_value ? nullable_guard_mode(type_is_any_type(ctx->expected_type) ? ctx->expected_type : ctx->top()) : nullable_guard_none;
               scr->cmds[guard_index].arg = pack2(static_cast<int32_t>(scr->cmds.size()), mode);
               sys->record_cmd_index(ctx, guard_index, 1);
             }
@@ -780,13 +796,14 @@ void system::register_function(std::string name, std::vector<std::string> func_a
             if constexpr (supports_nullable) if (nullable) {
               constexpr function_t guard = &detail::nullable_scope_guard<ret_type, &is_valid<ret_type>>;
               scr->cmds.push_back(container::command(guard, INT64_C(0)));
+              scr->note_call({ .fp = guard, .type = container::call_info::kind::guard });
             }
             sys->dispatch_node(ctx, scr, remaining);
             sys->scope_exit(ctx, scr, 1);
             if (nullable) {
               // A skipped call stands in for whatever the body leaves - nothing for an effect body.
               const bool body_has_value = ctx->stack_types.size() >= with_scope && !ctx->is_ignore();
-              const int32_t mode = body_has_value ? nullable_guard_mode(ctx->expected_type) : nullable_guard_none;
+              const int32_t mode = body_has_value ? nullable_guard_mode(type_is_any_type(ctx->expected_type) ? ctx->expected_type : ctx->top()) : nullable_guard_none;
               scr->cmds[guard_index].arg = pack2(static_cast<int32_t>(scr->cmds.size()), mode);
               sys->record_cmd_index(ctx, guard_index, 1);
             }
@@ -931,7 +948,7 @@ void system::register_operator(std::string name, const operator_props& ps, custo
           sys->apply_call_stack_effect<ret_type>(ctx, args_count);
           if constexpr (uftype == user_function_type::object) {
             // Scope-returning operators follow the same nested-block rules as functions.
-            if (offset < args.size() && offset == 1) { // no args
+            if (offset < args.size() && (offset == 1 || args_count == 0)) { // no args; a description may have moved the offset
               ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
               sys->fold_block(ctx, scr, args, basicf::invalid);
               sys->scope_exit(ctx, scr, 1);
@@ -1093,7 +1110,16 @@ void system::register_function_iter(std::string name, std::vector<std::string> f
         }
 
         constexpr function_t fs[] = { &useriter_unsafe<f, HT, vf>, &useriter<f, HT, vf> };
-        scr->cmds.emplace_back(container::command(fs[size_t(sys->safety())], scope_index));
+        const auto iterate = fs[size_t(sys->safety())];
+        scr->cmds.emplace_back(container::command(iterate, scope_index));
+        scr->note_call({
+          .fp = iterate,
+          .type = container::call_info::kind::iterator,
+          .operands = uint8_t(args_count),
+          .pushes = !utils::is_void_v<ret_type> && !std::is_same_v<ret_type, ignore_value>,
+          .scoped = requires_scope,
+          .check = &detail::check_scope<HT, vf>
+        });
 
         // Store each callback end as immediate data skipped by useriter.
         std::vector<size_t> jumps;
@@ -1129,10 +1155,7 @@ void system::register_function_iter(std::string name, std::vector<std::string> f
 
           ctx->push<input_type>();
           ctx->scope_stack.push_back(ctx->stack_types.size()-1);
-          {
-            description_placeholder placeholder(ctx);
-            sys->parse_arg<value_type>(ctx, scr, child, index, std::string_view(), std::string_view(), name);
-          }
+          sys->parse_arg<value_type>(ctx, scr, child, index, std::string_view(), std::string_view(), name);
           sys->scope_exit(ctx, scr, 1);
 
           if constexpr (!utils::is_void_v<value_type>) {
@@ -1327,6 +1350,9 @@ void system::compile_text(std::string_view name, std::string_view text, parse_co
   set_function_type sft(&ctx, function_type::lvalue);
 
   auto script_cmds = command_block(std::span<rpn_conversion_ctx::block>(output), &ctx.rpn_ctx.token_storage);
+  ctx.resolved_calls.clear();
+  ctx.blocks_begin = output.data();
+  ctx.blocks_end = output.data() + output.size();
 
   {
     set_expected_type set(&ctx, scope_type_name<ret_type>());

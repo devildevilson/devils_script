@@ -480,8 +480,9 @@ slot — when the call site gives it a bare `ctx:saved:x` / `ctx:arg:x` lvalue; 
 is by-value. A list-pipeline callback (`filter`/`map`/`sum`/…) may itself `execute` a list-using
 sub-script, with one rule: it cannot bind the very list it is currently iterating (rejected at parse).
 
-During `describe()`, an `execute` node is inspected without running its sub-script. If its value
-cannot be established safely, the description reports it as unavailable.
+`describe()` shows the value of an `execute` node and performs none of the sub-script's effects. To
+describe what is inside the sub-script as well, see `find_container` in
+[Description and Introspection](#description-and-introspection).
 
 Things that are easy to miss:
 
@@ -529,13 +530,51 @@ and keep native string storage alive for as long as contexts may hold views of i
 
 ## Description and Introspection
 
-Compiled containers can be traversed without normal execution through `container::describe`.
-Description entries expose node name, kind, nesting level, scope, value state, and partially
-evaluated values where available. This supports tooling such as UI descriptions, previews,
-debug views, and editor introspection.
+`container::describe` explains a script in a given context without performing it: what every node is
+worth, which parts would run, and what the effects would be. It is meant for tooltips ("+20 gold, of
+which 5 from ..."), previews and editors.
 
-`container::make_table` remains available for the older node-view style traversal; tests keep
-it aligned with `describe`.
+```cpp
+script.describe(&ctx, [](const ds::container::description_entry& e) {
+  // called for every node, parents before children
+});
+```
+
+It visits the whole script, including the parts this run would skip. `e.applies` tells them apart:
+
+| `applies` | meaning |
+| --- | --- |
+| `yes` | the script runs this node |
+| `no` | it does not: an untaken `select` branch, a block with a false `condition`, the operands after a logic block is decided, everything after an exception |
+| `unknown` | it depends on something the description does not know, such as a hidden roll |
+
+`e.value` is the value of the node. A node that opens a scope (`liege = { gold }`) has the object in
+`e.value` and the outcome of its block in `e.result`; for other nodes both are the same. `e.scope` is
+the object the node works on. When there is no value, `e.reason` says why (`effect`, `per_element`,
+`random`, `invalid_scope`, `failed`, `depends`, `no_value`) and `e.error` holds the message of an
+exception. A failing node does not hide the others.
+
+- **Effects** are not performed. Their arguments are evaluated and are the children of the effect node.
+- **Iterators and list operations** have their own value, and their body is described once, for an
+  element that is not known: what does not depend on the element has a value, the rest is
+  `per_element`. For `every_vassal = { effect = { add_gold = 50, add_prestige = age } }` that gives 50
+  for the gold and `per_element` for the age. An effect iterator is not called at all.
+- **`random` and `chance`** keep their outcome to themselves. Each branch of `random` is described
+  and has its probability in `e.chance`.
+- **`make_table`** collects the values and scopes of the nodes that may run, indexed by node.
+
+`describe_options` changes what is shown:
+
+| option | effect |
+| --- | --- |
+| `reveal_random` | show the outcome the next `process()` on this context would roll |
+| `iterations` | for debugging: after the general description, repeat the body of a value iterator or list operation for its first N elements, numbered in `e.iteration` |
+| `find_container` | returns the `container` of a script called through `execute`; its nodes then appear under the `execute` node, with `e.script` naming the script they belong to |
+| `execute_depth` | how many scripts deep to follow `find_container` |
+
+`describe()` works on a copy of the context and leaves the original as it was. It does call value
+functions and value iterators, also in branches that a real run would skip, so these must not change
+anything. A skipped call whose scope or argument object is not valid is not made.
 
 `system::dump_registered_functions()` lists every registered overload: scope, return type, arguments
 with their names and optionality (`base: double, bonus: double?`), iterator callbacks with element and

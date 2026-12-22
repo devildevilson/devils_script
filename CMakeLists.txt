@@ -128,6 +128,7 @@ set(SRC_LIST
   src/common.cpp
   src/context.cpp
   src/container.cpp
+  src/describe.cpp
   src/profile.cpp
   src/script_ast.cpp
   src/system_ast.cpp
@@ -192,8 +193,11 @@ if (DS_BUILD_TESTS)
     tests/statements.cpp
     tests/typecheck.cpp
     tests/description.cpp
+    tests/description_tree.cpp
+    tests/fold_types.cpp
     tests/context_lists.cpp
     tests/valueless.cpp
+    tests/overload_cost.cpp
     tests/builtins.cpp
     tests/case1.cpp
     tests/introspection.cpp

@@ -607,7 +607,8 @@ int64_t list_pipeline(int64_t arg, context* ctx, const script_container* scr) {
   // after each one. They cannot change this list itself - the parser rejects that.
   const size_t slot = list_index + ctx->list_base;
   const auto list = [ctx, slot]() -> std::vector<stack_element>& { return ctx->lists[slot]; };
-  const auto expected = input_type_ref == 0
+  // -1: the compiler did not know the type either, such as that of an argument used nowhere else.
+  const auto expected = input_type_ref < 0 ? std::string_view() : input_type_ref == 0
     ? (ctx->list_types[slot].empty() ? scr->lists[list_index].type : std::string_view())
     : scr->types[size_t(input_type_ref - 1)];
   using kind_t = container::list_pipeline_kind;

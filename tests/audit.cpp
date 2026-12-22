@@ -150,7 +150,7 @@ TEST_CASE("audit: overload probing keeps diagnostics transactional") {
   CHECK(warnings.empty());
 }
 
-TEST_CASE("audit: describe never executes a subscript") {
+TEST_CASE("audit: describe never performs the effects of a subscript") {
   ds::system sys;
   sys.init_basic_functions(); sys.init_math();
   sys.register_function<&bump>("bump");
@@ -168,11 +168,13 @@ TEST_CASE("audit: describe never executes a subscript") {
     ctx.create_lists(&caller);
     ctx.set_saved(0, 33.0);
     effects = 0;
-    bool unavailable = false;
+    bool shown = false;
     caller.describe(&ctx, [&](const ds::container::description_entry& e) {
-      if (e.name == "execute") { CHECK(e.state == ds::container::description_value_state::unavailable); unavailable = true; }
+      CHECK(e.error.empty());
+      if (e.name == "execute" && e.type == ds::utils::type_name<double>()) { CHECK(e.value.get<double>() == 7.0); shown = true; }
+      if (e.name == "execute" && e.type.empty()) shown = true;
     });
-    CHECK(unavailable);
+    CHECK(shown);
     CHECK(effects == 0);
     CHECK(ctx.get_saved<double>(0) == 33.0);
     for (const auto& list : ctx.lists) CHECK(list.empty());

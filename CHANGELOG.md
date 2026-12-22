@@ -4,6 +4,64 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `describe()` covers the whole script. Skipped branches, blocks with a false `condition`, what follows
+  a decided `AND`/`OR` and what follows an exception are evaluated too and marked by the new
+  `description_entry::applies`.
+- Iterator and list operation bodies are described for an unknown element: whatever does not depend on
+  it has a value. This includes the bodies of effect iterators, which had none before.
+- Branches of `random` have their probability in `description_entry::chance`.
+- `description_entry` also has `result` (the outcome of a node that opens a scope), `type`, `reason`,
+  `script`, `line`, `column` and `iteration`.
+- `describe_options`: `reveal_random`, `iterations`, `find_container` and `execute_depth`.
+- Variables of `ctx_save` / `ctx_set` and list operations (`filter`, `sum`, `default`, ...) have
+  description nodes of their own.
+
+### Changed
+
+- `describe()` hides the outcome of `random` and `chance` unless `reveal_random` is set.
+- `describe()` shows the value of `execute` instead of reporting everything after it as unavailable.
+- In `describe()`, `value` of a node that opens a scope is always the object; the outcome is in `result`.
+- `describe()` calls value functions in branches the script would skip. They must not change anything.
+- `describe()` copies the context once instead of once per command.
+- Removed `context::description_unavailable`, `container::description_cmd_index_offsets`,
+  `container::description_cmd_index_nodes`, and `placeholder` and `effect` of `block_description`.
+- The layouts of `container`, `context` and `block_description` changed: rebuild consumers when updating
+  the library.
+- Compile time grows linearly with script length and no longer doubles with every nested overloaded
+  call. Overload candidates are compiled in place and rolled back instead of into copies of the
+  container, and each decision is remembered. 3200 rows compile in 93 ms instead of 4.7 s, a `select`
+  nested 14 deep in 0.6 ms instead of 370 ms. The compiled scripts are the same. The layout of
+  `system::parse_context` changed: rebuild consumers when updating the library.
+
+### Fixed
+
+- Rows of a wrong type are compile errors. Inside a scope, `up = { score, "text" }` or a `sequence` with an
+  object in a branch used to compile: safe mode threw at run time, unsafe mode added the raw bytes of
+  the string or object to the sum.
+- A block that takes its type from the first row (in `ctx_save`, `add_to` or the value of `switch`)
+  converts the later rows to that type or rejects them. `{ condition = x, 5 }, score` is now an error,
+  because the first row makes the block an integer: write `5.0`.
+- `up = { custom_description = d, a, b }` in a numeric block counts all rows. Everything after the first
+  one was dropped with a "dead code" warning.
+- A block of a custom arithmetic type inside a scope uses the registered `ADD` instead of adding the
+  values as numbers, and a term skipped by `?=` is left out of such a sum.
+- `switch` has the type of its first case where any type is accepted, so its value can be saved, compared
+  and put in a list.
+- `true` works as the first term of a sum inside a scope, and as a conditional or `?=` term.
+- `execute` rejects an in/out argument whose variable has another type. An integer variable passed to a
+  `double` argument silently became a `double`, and the next read of it failed. Pass an expression
+  (`a = ctx:saved:i + 0`) to pass it by value.
+- `add_to` accepts an argument whose type the script never determines. It failed on every run.
+- `describe()` finds values that one failing or skipped command used to make unavailable for the rest of
+  the script, and no longer shows a leftover value on effect blocks.
+- `describe()` drops the arguments of an effect it skips. They stayed on the stack, so every scope
+  after `add_gold = 5` read the wrong slot: its values were unavailable, or silently belonged to
+  another object.
+
 ## [2.1.2] - 2026-12-22
 
 ### Changed

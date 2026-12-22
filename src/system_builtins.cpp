@@ -1,4 +1,5 @@
 #include "devils_script/system.h"
+#include "builtin_ops.h"
 #include "packet_math.h"
 #include "profile_run.h"
 
@@ -423,7 +424,7 @@ static int64_t debug_trace(int64_t, context* ctx, const script_container* scr) {
   return -1;
 }
 // Append the callee's empty list frame.
-static int64_t list_frame_enter(int64_t arg, context* ctx, const script_container*) {
+int64_t list_frame_enter(int64_t arg, context* ctx, const script_container*) {
   const auto size = ctx->lists.size() + size_t(arg);
   ctx->list_types.reserve(size);
   ctx->lists.resize(size);
@@ -432,7 +433,7 @@ static int64_t list_frame_enter(int64_t arg, context* ctx, const script_containe
 }
 
 // Drop the top `arg` list slots — the sub-script's list frame — once the call has returned.
-static int64_t list_frame_exit(int64_t arg, context* ctx, const script_container*) {
+int64_t list_frame_exit(int64_t arg, context* ctx, const script_container*) {
   ctx->lists.resize(ctx->lists.size() - size_t(arg));
   ctx->list_types.resize(ctx->lists.size());
   return 0;
@@ -440,7 +441,7 @@ static int64_t list_frame_exit(int64_t arg, context* ctx, const script_container
 
 // Swap bound lists in both directions while list_base belongs to the caller.
 // The callee slot is relative to the end of the list vector.
-static int64_t swap_bound_list(int64_t arg, context* ctx, const script_container*) {
+int64_t swap_bound_list(int64_t arg, context* ctx, const script_container*) {
   const auto [top_off, caller_index] = unpack2(arg);
   const auto callee = ctx->lists.size() - size_t(top_off);
   const auto caller = size_t(caller_index) + ctx->list_base;
@@ -449,7 +450,7 @@ static int64_t swap_bound_list(int64_t arg, context* ctx, const script_container
   return 0;
 }
 
-static int64_t check_native_list_type(const int64_t arg, context* ctx, const script_container* scr) {
+int64_t check_native_list_type(const int64_t arg, context* ctx, const script_container* scr) {
   const auto [slot, type] = unpack2(arg);
   if (type >= 0) ctx->check_list_type(ctx->list_base + size_t(slot), scr->types[size_t(type)]);
   return 0;
@@ -461,14 +462,14 @@ static inline size_t returned_sub_arg_base(const context* ctx, const script_cont
 }
 
 // Copy the callee argument back to the caller saved slot.
-static int64_t writeback_arg_to_saved(int64_t arg, context* ctx, const script_container* scr) {
+int64_t writeback_arg_to_saved(int64_t arg, context* ctx, const script_container* scr) {
   const auto [sub_slot, caller_index] = unpack2(arg);
   ctx->set_saved(size_t(caller_index) + ctx->saved_base, ctx->get_arg<any_stack>(returned_sub_arg_base(ctx, scr) + size_t(sub_slot)));
   return 0;
 }
 
 // Copy the callee argument back to the caller argument slot.
-static int64_t writeback_arg_to_arg(int64_t arg, context* ctx, const script_container* scr) {
+int64_t writeback_arg_to_arg(int64_t arg, context* ctx, const script_container* scr) {
   const auto [sub_slot, caller_index] = unpack2(arg);
   ctx->set_arg(size_t(caller_index) + ctx->arg_base, ctx->get_arg<any_stack>(returned_sub_arg_base(ctx, scr) + size_t(sub_slot)));
   return 0;
@@ -493,9 +494,8 @@ static int64_t execute_signature(const script_container* sub) noexcept {
 
 // Consume arguments from the stack top and run the callee above the caller's frame. The two commands
 // after this one are immediate data: the callee's shape and signature when the caller was compiled.
-static int64_t execute_script(int64_t arg, context* ctx, const script_container* scr) {
+int64_t execute_script(int64_t arg, context* ctx, const script_container* scr) {
   const auto* sub = reinterpret_cast<const script_container*>(static_cast<intptr_t>(arg));
-  if (ctx->describing) throw context::description_unavailable{};
   const auto [shape, type_index] = unpack2(scr->cmds[ctx->current_index + 1].arg);
   const size_t compiled_nargs = uint32_t(shape) & 0xffff;
   const auto old_index = ctx->current_index;
@@ -565,7 +565,8 @@ static int64_t execute_script(int64_t arg, context* ctx, const script_container*
   ctx->current_index = 0;
   ctx->entering_script = sub;     // the one nested entry process() accepts on a running context
   // process() saves/restores current_script itself.
-  if (ctx->profile != nullptr) [[unlikely]] detail::process_profiled(*sub, ctx);
+  if (ctx->describer != nullptr) [[unlikely]] detail::describe_execute(*sub, ctx);
+  else if (ctx->profile != nullptr) [[unlikely]] detail::process_profiled(*sub, ctx);
   else sub->process(ctx);
 
   const any_stack result = ctx->_return_value;
@@ -613,7 +614,15 @@ static any_stack executefn() { return any_stack{}; }
 template <auto f>
 static void add_cmd(const system* sys, container* scr) {
   constexpr function_t fs[] = { &mathfunc_unsafe<f>, &mathfunc<f> };
-  scr->cmds.emplace_back(fs[size_t(sys->safety())], INT64_C(0));
+  const auto fp = fs[size_t(sys->safety())];
+  scr->cmds.emplace_back(fp, INT64_C(0));
+  scr->note_call({ .fp = fp, .operands = uint8_t(utils::function_arguments_count<decltype(f)>), .pushes = true });
+}
+
+using call_kind = container::call_info::kind;
+static void add_builtin(container* scr, const container::call_info& info, const int64_t arg = 0) {
+  scr->cmds.emplace_back(info.fp, arg);
+  scr->note_call(info);
 }
 
 #define ADD_CMD(fn) add_cmd<fn>
@@ -659,7 +668,7 @@ void system::init_basic_functions() {
     offset += message.size();
     if (offset < args.size()) sys->raise_error(std::format("Too many arguments for function '{}'", args.name()));
 
-    scr->cmds.emplace_back(&internal::debug_assert, INT64_C(0));
+    add_builtin(scr, { .fp = &internal::debug_assert, .type = call_kind::trap, .operands = 2 });
     ctx->pop();
     ctx->pop();
     // No value, like ctx_save: a value block skips it, so debug helpers work in any block.
@@ -677,7 +686,7 @@ void system::init_basic_functions() {
     offset += message.size();
     if (offset < args.size()) sys->raise_error(std::format("Too many arguments for function '{}'", args.name()));
 
-    scr->cmds.emplace_back(&internal::debug_trace, INT64_C(0));
+    add_builtin(scr, { .fp = &internal::debug_trace, .operands = 1 });
     ctx->pop();
     ctx->push<ignore_value>();   // see assert
     return args.size();
@@ -786,9 +795,15 @@ void system::init_basic_functions() {
         sys->dispatch_node(ctx, scr, *value);
       }
       const auto top = ctx->top();
+      if (inout) {
+        // The result is written back, so the caller's slot needs the exact type; reading it may have converted.
+        const auto [is_saved, var] = *inout;
+        const auto slot_type = is_saved ? scr->saved[scr->find_saved(var)].type : scr->args[scr->find_arg(var)].type;
+        if (slot_type != expected)
+          sys->raise_error(std::format("'execute' in/out argument '{}' of '{}' must match type '{}' exactly, but '{}' is '{}'; pass an expression to pass it by value",
+                                       arg_name, script_name, expected, var, slot_type));
+      }
       if (top != expected) {
-        // Require an exact type for an in/out slot.
-        if (inout) sys->raise_error(std::format("'execute' in/out argument '{}' of '{}' must match type '{}' exactly, got '{}'", arg_name, script_name, expected, top));
         // Use registered implicit conversions for by-value arguments.
         if (!sys->can_convert_implicitly(top, expected))
           sys->raise_error(std::format("'execute' argument '{}' of '{}' expects type '{}', got '{}'", arg_name, script_name, expected, top));
@@ -1147,8 +1162,7 @@ void system::init_basic_functions() {
         sys->convert_top_to(ctx, scr, exp, std::format("Block '{}' in 'sequence'", block.name()));
         sys->push_basic_function(ctx, scr, basicf::sumi, 0);
       } else if (exp_is_fund) {
-        if (ctx->is<int64_t>()) sys->setup_type_conversion<int64_t, double>(ctx, scr);
-        if (ctx->is<bool>()) sys->setup_type_conversion<bool, double>(ctx, scr);
+        sys->convert_top_to_number(ctx, scr, std::format("Block '{}' in 'sequence'", block.name()));
         sys->push_basic_function(ctx, scr, basicf::sum, 0);
       }
     }
@@ -1192,14 +1206,17 @@ void system::init_basic_functions() {
     bool has_case = false;
     bool has_default = false;
 
-    // Runs a case body and brings its value to the switch's type.
+    // Runs a case body and brings its value to the switch's type: the expected one, or that of the first
+    // case where any type will do.
+    std::string_view result_type = exp;
     const auto emit_case_body = [&](const command_block& curblock) {
       const size_t before_case = ctx->stack_types.size();
       sys->dispatch_node(ctx, scr, curblock);
       if (exp_is_void) ctx->drop_ignore_above(before_case);
       else {
         if (ctx->is_ignore()) sys->raise_error(std::format("'switch' case '{}' returns 'ignore_value'", curblock.name()));
-        sys->convert_top_to(ctx, scr, exp, std::format("'switch' case '{}'", curblock.name()));
+        if (type_is_any_type(result_type)) result_type = ctx->top();
+        sys->convert_top_to(ctx, scr, result_type, std::format("'switch' case '{}'", curblock.name()));
         ctx->pop();
       }
     };
@@ -1246,12 +1263,12 @@ void system::init_basic_functions() {
     }
 
     if (!has_case) sys->raise_error("'switch' requires at least one case block with 'value'");
-    if (!has_default && !exp_is_void) scr->cmds.push_back(container::command(&switch_no_match, INT64_C(0)));
+    if (!has_default && !exp_is_void) add_builtin(scr, { .fp = &switch_no_match, .type = call_kind::trap });
 
     e.bind(end);
     sys->push_basic_function(ctx, scr, basicf::erase, int64_t(switch_index));
     ctx->erase(switch_index);
-    if (!exp_is_void) ctx->push(exp);
+    if (!exp_is_void) ctx->push(result_type);
 
     return args.size();
   });
@@ -1291,7 +1308,7 @@ void system::init_basic_functions() {
         if (wnode.empty()) sys->raise_error(std::format("'random' node requires all of nodes to have node 'weight'"));
 
         set_expected_type set(ctx, utils::type_name<script_float_t>());
-        const size_t start = scr->block_descs.size();
+        const auto start = sys->begin_description(ctx, scr, wnode);
         sys->fold_block(ctx, scr, wnode, basicf::ADD);
         const auto cd = wnode.find(custom_description_constant);
         sys->setup_block_description(ctx, scr, wnode.name(), sys->static_string_arg(cd, custom_description_constant), start);
@@ -1299,23 +1316,23 @@ void system::init_basic_functions() {
         if (ctx->stack_types.size() != stack_index + weight_count + 2)
           sys->raise_error("'random' weight must produce one value");
         sys->convert_top_to(ctx, scr, utils::type_name<script_float_t>(), "'random' weight");
-        scr->cmds.push_back(container::command(&check_random_weight, INT64_C(0)));
+        add_builtin(scr, { .fp = &check_random_weight, .type = call_kind::in_place, .operands = 1, .pushes = true });
         ++weight_count;
       }
     }
 
-    scr->cmds.emplace_back(&prepare_random_weights, pack2(int32_t(stack_index), int32_t(weight_count)));
+    add_builtin(scr, { .fp = &prepare_random_weights, .type = call_kind::draw }, pack2(int32_t(stack_index), int32_t(weight_count)));
     ctx->stack_types[stack_index] = utils::type_name<script_int_t>();
 
     std::string_view value_type = exp;
 
     size_t counter = 0;
     for (const auto& curblock : args.children()) {
-      scr->cmds.emplace_back(&matches_random_branch, pack2(int32_t(stack_index), int32_t(counter++)));
+      add_builtin(scr, { .fp = &matches_random_branch, .type = call_kind::draw, .pushes = true }, pack2(int32_t(stack_index), int32_t(counter++)));
       ctx->push<bool>();
       e.guarded_clause(end, true, [&]{
         const size_t stack_size = ctx->stack_types.size();
-        const size_t start = scr->block_descs.size();
+        const auto start = sys->begin_description(ctx, scr, curblock);
         sys->fold_block(ctx, scr, curblock, basicf::invalid);
         const auto cd = curblock.find(custom_description_constant);
         sys->setup_block_description(ctx, scr, curblock.name(), sys->static_string_arg(cd, custom_description_constant), start);
@@ -1404,16 +1421,11 @@ void system::init_basic_functions() {
     sys->push_basic_function(ctx, scr, basicf::pushctxvalue, index);
     if (nextblock.empty()) return args.size();
 
-    const size_t desc_start = scr->block_descs.size();
-
     const scope_type_inference inference(ctx);
     ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
     // Dispatch the next scope-path element itself before its children.
     sys->dispatch_node(ctx, scr, nextblock);
     sys->scope_exit(ctx, scr, 1);
-
-    const auto desc_name = sys->static_string_arg(nextblock.find(custom_description_constant), custom_description_constant);
-    sys->setup_block_description(ctx, scr, nextblock.name(), desc_name, desc_start);
 
     return args.size();
   });
@@ -1429,10 +1441,12 @@ void system::init_basic_functions() {
 
       set_expected_type set(ctx, utils::type_name<element_view>());
       const auto childchild = command_block(child, 1);
+      const auto start = sys->begin_description(ctx, scr, child);
       sys->dispatch_node(ctx, scr, childchild);
 
       const auto top = ctx->top();
       if (ctx->is_ignore()) sys->raise_error(std::format("Saved value '{}' has no value", child.name()));
+      sys->setup_block_description(ctx, scr, child.name(), std::string_view(), start, container::description_node_kind::argument);
 
       size_t index = scr->find_saved(child.name());
       if (index >= scr->saved.size()) {
@@ -1522,10 +1536,12 @@ void system::init_basic_functions() {
 
       set_expected_type set(ctx, utils::type_name<element_view>());
       const auto childchild = command_block(child, 1);
+      const auto start = sys->begin_description(ctx, scr, child);
       sys->dispatch_node(ctx, scr, childchild);
 
       const auto top = ctx->top();
       if (ctx->is_ignore()) sys->raise_error(std::format("Argument '{}' has no value", child.name()));
+      sys->setup_block_description(ctx, scr, child.name(), std::string_view(), start, container::description_node_kind::argument);
 
       // Reuse a matching argument slot before declaring one.
       size_t index = scr->find_arg(child.name());
@@ -1749,6 +1765,7 @@ void system::init_basic_functions() {
 
         // Backpatch three metadata slots with opcode-relative bounds and the input type at this op.
         auto input_type_at_op = scr->lists[index].type;
+        const auto op_node = sys->begin_description(ctx, scr, op);
         const size_t op_cmd = scr->cmds.size();
         scr->cmds.emplace_back(container::command(&list_pipeline, pack2(int32_t(kind), int32_t(index))));
         scr->cmds.emplace_back(container::command(&list_op_data, int64_t(0)));  // [op+1] value range
@@ -1778,7 +1795,11 @@ void system::init_basic_functions() {
           const auto expected = (kind == container::list_pipeline_kind::min || kind == container::list_pipeline_kind::max || kind == container::list_pipeline_kind::average)
             ? utils::type_name<script_float_t>()
             : (scr->lists[index].type.empty() ? utils::type_name<any_stack>() : scr->lists[index].type);
+          const auto default_node = sys->begin_description(ctx, scr, default_body);
           const auto [s, en, result_type] = compile_default_section(default_body, expected);
+          ctx->push(result_type);
+          sys->setup_block_description(ctx, scr, "default", std::string_view(), default_node, container::description_node_kind::argument);
+          ctx->pop();
           default_start = s;  // default_end == end
         }
 
@@ -1790,7 +1811,8 @@ void system::init_basic_functions() {
         sys->record_cmd_index(ctx, op_cmd + 1, 2, op_cmd, true);
         sys->record_cmd_index(ctx, op_cmd + 2, 1, op_cmd, true);
         sys->record_cmd_index(ctx, op_cmd + 2, 2, op_cmd, false);
-        if (!input_type_at_op.empty()) {
+        if (type_is_any_type(input_type_at_op)) scr->cmds[op_cmd + 3].arg = -1;
+        else if (!input_type_at_op.empty()) {
           // 1-based index into scr->types; 0 means "the list's own type".
           auto itr = std::find(scr->types.begin(), scr->types.end(), input_type_at_op);
           if (itr == scr->types.end()) itr = scr->types.insert(itr, input_type_at_op);
@@ -1807,6 +1829,7 @@ void system::init_basic_functions() {
         } else if (kind == container::list_pipeline_kind::first || kind == container::list_pipeline_kind::last) {
           ctx->push(scr->lists[index].type.empty() ? utils::type_name<any_stack>() : scr->lists[index].type);
         }
+        sys->setup_block_description(ctx, scr, op.name(), std::string_view(), op_node, has_value_callback(kind) ? container::description_node_kind::iterator : container::description_node_kind::function);
 
         reduced = is_reducer(kind);
       }

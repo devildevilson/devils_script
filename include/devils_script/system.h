@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <deque>
 #include <atomic>
+#include <exception>
 #include <vector>
 #include "devils_script/common.h"
 #include "devils_script/type_traits.h"
@@ -180,7 +181,6 @@ public:
     // Protect live lists from mutation while compiling their callbacks.
     std::vector<size_t> iterated_lists;
     size_t prev_chaining;
-    size_t description_placeholder_depth;
 
     // Track the operand peak and the deepest callee frames.
     size_t max_stack_depth;
@@ -229,6 +229,18 @@ public:
     // Removable context push/unwind pairs with their description scope slot.
     struct dead_context_push { size_t cmd; size_t unwind; int64_t scope_slot; };
     std::vector<dead_context_push> dead_context_pushes;
+
+    // Overload decisions already made in this parse, by call node. A call is resolved again whenever an
+    // enclosing overload is tried; without this the work doubles with every level of nesting.
+    struct resolved_call {
+      std::string key;               // everything the choice depends on, see system::resolve_function
+      const void* data = nullptr;    // the chosen command_data, or null when `error` was raised
+      std::exception_ptr error;
+    };
+    std::unordered_map<const void*, std::vector<resolved_call>> resolved_calls;
+    // The normalized blocks of this parse: only these have an address that identifies a call.
+    const void* blocks_begin = nullptr;
+    const void* blocks_end = nullptr;
 
     // per-parse mutable scratch — moved off `system` so the registry stays const/shareable
     rpn_conversion_ctx rpn_ctx;
@@ -311,6 +323,8 @@ public:
   // True when `child` checks its own condition: an anonymous `{ ... }` block, or the body of a call
   // that opens an object scope (`liege = { condition = ..., ... }`, `this`, `prev`, `outer`).
   bool child_folds_own_condition(const command_block& child) const;
+  // True when `cond` is a guard that a parent or the block itself has already compiled.
+  static bool condition_consumed(const parse_ctx* ctx, const command_block& cond) noexcept;
 
   // Emit instructions and patch forward jumps against the current parse state.
   struct emitter {
@@ -460,13 +474,6 @@ public:
     ~change_chain_index() noexcept;
   };
 
-  class description_placeholder {
-  public:
-    parse_ctx* ctx;
-    description_placeholder(parse_ctx* ctx) noexcept;
-    ~description_placeholder() noexcept;
-  };
-
   using argument_callback = std::function<void(parse_ctx*, container*, const size_t, const command_block&)>;
 
   using err_fn = std::function<void(const std::string &)>;
@@ -502,6 +509,8 @@ public:
                                    const bool value_on_top, const std::string_view& slot) const;
   // Convert the stack top implicitly or reject it, naming the producer in the error.
   void convert_top_to(parse_ctx* ctx, container* scr, const std::string_view& to, const std::string_view& what) const;
+  // The same for the script's floating-point type, which also takes a bool.
+  void convert_top_to_number(parse_ctx* ctx, container* scr, const std::string_view& what) const;
 
   void toggle_safety();
   bool safety() const;
@@ -561,7 +570,7 @@ public:
   // Emit the selected safe or unsafe handler. The block description is built separately.
   template <auto f, typename HT, is_valid_t<HT> vf>
     requires(valid_function_type<decltype(f)> && valid_stack_type_v<HT>)
-  void emit_call_instruction(parse_ctx* ctx, container* scr, function_t safe, function_t unsafe, const int64_t scope_index) const;
+  void emit_call_instruction(parse_ctx* ctx, container* scr, function_t safe, function_t unsafe, const int64_t scope_index, const bool named = false) const;
 
   // Applies a call's declared stack effect: consume `pops` argument slots, push the result type.
   template <typename RetT>
@@ -670,14 +679,18 @@ public:
   // Reserve additional container capacity from this batch of normalized blocks.
   void reserve_from_hint(container* scr, const size_t block_count, const size_t token_bytes) const;
 
+  // Where a description node begins: taken before its first command, closed by setup_block_description.
+  struct description_start { size_t node, cmd, stack, line, column; };
+  description_start begin_description(const parse_ctx* ctx, const container* scr, const command_block& block) const;
+  // `resolved` is the overload the node calls, if any.
   void setup_block_description(
     parse_ctx* ctx,
     container* scr,
     const std::string_view& token,
     const std::string_view& custom_desc,
-    const size_t start,
-    const size_t cmd_start = SIZE_MAX,
-    const container::description_node_kind kind = container::description_node_kind::unknown
+    const description_start& start,
+    const container::description_node_kind kind = container::description_node_kind::unknown,
+    const command_data* resolved = nullptr
   ) const;
 
   size_t push_basic_function(parse_ctx* ctx, container* scr, const basicf id, const int64_t arg) const;

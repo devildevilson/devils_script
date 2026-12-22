@@ -197,11 +197,61 @@ int64_t invoke_mathfunc(int64_t val, context* ctx, const script_container* scr, 
   return -int64_t(COUNT) + 1;
 }
 
+// describe() asks these before a call it makes on its own account: the object may be missing where a
+// real run would not have got to the call.
+template <typename HT, is_valid_t<HT> vt>
+container::call_info::problem check_scope([[maybe_unused]] const context* ctx, [[maybe_unused]] const int64_t scope_slot, bool) {
+  using problem = container::call_info::problem;
+  if constexpr (!utils::is_void_v<HT>) {
+    const int64_t slot = scope_slot + int64_t(ctx->frame_base);
+    if (!ctx->stack.is<HT>(slot)) return problem::scope;
+    HT scope = ctx->stack.get<HT>(slot);
+    if (!std::invoke(vt, scope)) return problem::scope;
+  }
+  return problem::none;
+}
+
+template <typename T>
+bool usable_argument(const context* ctx, const int64_t index) {
+  if constexpr (utils::is_optional_v<T>) {
+    return ctx->stack.invalid(index) || usable_argument<final_stack_el_t<utils::optional_value_t<T>>>(ctx, index);
+  } else if constexpr (std::is_enum_v<T>) {
+    return ctx->stack.is<int64_t>(index);
+  } else if constexpr (is_typeless_v<T>) {
+    return true;
+  } else {
+    if (!ctx->stack.is<T>(index)) return false;
+    const T value = ctx->stack.get<T>(index);
+    if constexpr (std::is_pointer_v<T> || requires { is_valid_detail(value); }) return is_valid<T>(value);
+    else return true;
+  }
+}
+
+template <auto f, typename HT, is_valid_t<HT> vt>
+container::call_info::problem check_call(const context* ctx, const int64_t scope_slot, [[maybe_unused]] const bool named) {
+  using F = decltype(f);
+  using problem = container::call_info::problem;
+  constexpr size_t offset = size_t(!utils::is_void_v<HT> && is_not_member_function<F>);
+  constexpr size_t count = utils::function_arguments_count<F> - offset;
+  if (const auto found = check_scope<HT, vt>(ctx, scope_slot, false); found != problem::none) return found;
+  bool usable = true;
+  utils::static_for<count>([&](auto index) {
+    using arg_t = std::remove_cvref_t<el_t<F, index + offset>>;
+    usable = usable && usable_argument<arg_t>(ctx, -int64_t(count - index) - int64_t(named));
+  });
+  return usable ? problem::none : problem::argument;
+}
+
 // Pop the command name so the effect arguments are on top again.
 std::string_view take_command_name(context* ctx);
 
 // Effects (void functions, on_effect hooks, void iterators) are skipped while ctx->describing is set:
-// describe() cannot see the commands inside the callback of a value-returning iterator.
+// describe() cannot see the commands inside the callback of a value-returning iterator. Script lists
+// live in the described copy of the context, so their functions run.
+template <typename HT>
+bool performs_effects(const context* ctx) noexcept {
+  return std::is_same_v<std::remove_cvref_t<HT>, internal::thisctxlist> || !ctx->describing;
+}
 
 template <size_t OFF, size_t COUNT, auto f, on_effect_t<decltype(f), scope_t<decltype(f)>> eff, size_t... I>
 int64_t invoke_userfunc(context* ctx, [[maybe_unused]] const script_container* scr, std::index_sequence<I...>) {
@@ -244,11 +294,11 @@ int64_t invoke_userfunc_scope(context* ctx, [[maybe_unused]] const script_contai
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
     if constexpr (!fn_is_set<eff>) {
-      if (!ctx->describing) std::invoke(f, scope, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
+      if (performs_effects<HT>(ctx)) std::invoke(f, scope, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
     } else {
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       const auto& t = std::make_tuple(scope, stack_get<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
-      if (!ctx->describing) {
+      if (performs_effects<HT>(ctx)) {
         std::apply(f, t);
         std::invoke(eff, ctx->userptr, name, t);
       }
@@ -333,11 +383,11 @@ int64_t invoke_userfunc_scope_unsafe(context* ctx, [[maybe_unused]] const script
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
     if constexpr (!fn_is_set<eff>) {
-      if (!ctx->describing) std::invoke(f, scope, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
+      if (performs_effects<HT>(ctx)) std::invoke(f, scope, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
     } else {
       const auto name = take_command_name(ctx);   // pushed on top ahead of the args
       const auto& t = std::make_tuple(scope, stack_get_unsafe<el_t<decltype(f), I+OFF>>(ctx, -int64_t(COUNT - I))...);
-      if (!ctx->describing) {
+      if (performs_effects<HT>(ctx)) {
         std::apply(f, t);
         std::invoke(eff, ctx->userptr, name, t);
       }
@@ -413,10 +463,10 @@ int64_t invoke_userfunc_scope_noargs(context* ctx, [[maybe_unused]] const script
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
     if constexpr (!fn_is_set<eff>) {
-      if (!ctx->describing) std::invoke(f, scope);
+      if (performs_effects<HT>(ctx)) std::invoke(f, scope);
     } else {
       const auto name = take_command_name(ctx);   // the only thing pushed ahead of a no-arg call
-      if (!ctx->describing) {
+      if (performs_effects<HT>(ctx)) {
         std::invoke(f, scope);
         std::invoke(eff, ctx->userptr, name, std::make_tuple(scope));
       }
@@ -488,10 +538,10 @@ int64_t invoke_userfunc_scope_unsafe_noargs(context* ctx, [[maybe_unused]] const
   using ret_val_t = std::remove_cvref_t<utils::function_result_type<decltype(f)>>;
   if constexpr (utils::is_void_v<ret_val_t> || std::is_same_v<ret_val_t, ignore_value>) {
     if constexpr (!fn_is_set<eff>) {
-      if (!ctx->describing) std::invoke(f, scope);
+      if (performs_effects<HT>(ctx)) std::invoke(f, scope);
     } else {
       const auto name = take_command_name(ctx);   // the only thing pushed ahead of a no-arg call
-      if (!ctx->describing) {
+      if (performs_effects<HT>(ctx)) {
         std::invoke(f, scope);
         std::invoke(eff, ctx->userptr, name, std::make_tuple(scope));
       }

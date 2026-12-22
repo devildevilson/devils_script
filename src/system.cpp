@@ -11,6 +11,7 @@
 #include "devils_script/context.h"
 #include "devils_script/string-utils.hpp"
 #include "packet_math.h"
+#include "builtin_ops.h"
 
 // Compiler and public system entry points. Whole scripts and streamed rows both lower from
 // normalized prefix blocks into a typed command stream. Scope dispatch, overload resolution,
@@ -281,8 +282,6 @@ system::scope_type_inference::~scope_type_inference() noexcept { ctx->scope_type
 system::change_chain_index::change_chain_index(parse_ctx* ctx) noexcept : ctx(ctx) { ctx->prev_chaining += 2; }
 system::change_chain_index::~change_chain_index() noexcept { ctx->prev_chaining -= 2; }
 
-system::description_placeholder::description_placeholder(parse_ctx* ctx) noexcept : ctx(ctx) { ctx->description_placeholder_depth += 1; }
-system::description_placeholder::~description_placeholder() noexcept { ctx->description_placeholder_depth -= 1; }
 
 
 
@@ -564,6 +563,11 @@ void system::convert_top_to(parse_ctx* ctx, container* scr, const std::string_vi
   setup_type_conversion(ctx, scr, ctx->top(), to);
 }
 
+void system::convert_top_to_number(parse_ctx* ctx, container* scr, const std::string_view& what) const {
+  if (ctx->is<bool>()) setup_type_conversion<bool, double>(ctx, scr);
+  else convert_top_to(ctx, scr, utils::type_name<script_float_t>(), what);
+}
+
 void system::setup_type_conversion(parse_ctx* ctx, container* scr, const std::string_view& from, const std::string_view& to) const {
   if (from == to) return;
   const auto path = find_conversion_path(from, to);
@@ -577,6 +581,107 @@ void system::setup_type_conversion(parse_ctx* ctx, container* scr, const std::st
     ctx->stack_types.back() = edge->to;
   }
   ctx->conversion_cost += path->cost;
+}
+
+namespace {
+template <typename Failure>
+[[noreturn]] void raise_resolution_failure(const std::vector<Failure>& failures, const std::string_view name, const std::string_view current_scope) {
+  if (failures.empty()) throw parse_rejected(std::format("Could not find function '{}' for scope type '{}'", name, current_scope));
+  // The most telling failure: the highest kind, then the one that got furthest into the source.
+  const auto rank = [](const parse_rejected& e) { return std::make_tuple(e.kind, e.positioned(), e.line, e.column); };
+  const Failure* chosen = &failures.front();
+  for (const auto& f : failures) if (rank(f.error) > rank(chosen->error)) chosen = &f;
+
+  if (chosen->error.kind == rejection::return_type && !chosen->error.positioned()) {
+    if (failures.size() == 1) throw chosen->error;
+    std::string reasons;
+    for (const auto& f : failures) reasons += std::format("{}candidate '{}': {}", reasons.empty() ? "" : "; ", f.signature, f.error.what());
+    throw parse_rejected(std::format("Could not resolve function '{}' for scope type '{}': {}", name, current_scope, reasons), rejection::return_type);
+  }
+
+  // Other candidates that failed on an error of their own are worth listing; overloads of the
+  // wrong type are not.
+  std::string others;
+  if (chosen->error.kind == rejection::error) {
+    for (const auto& f : failures) {
+      if (&f == chosen || f.error.kind != rejection::error) continue;
+      if (f.error.reason == chosen->error.reason && f.error.line == chosen->error.line && f.error.column == chosen->error.column) continue;
+      others += std::format("{}'{}': {}", others.empty() ? "" : "; ", f.signature, f.error.what());
+    }
+  }
+  if (others.empty()) throw chosen->error;
+  const auto& e = chosen->error;
+  const auto full = std::format("{} (other candidates of '{}': {})", e.what(), name, others);
+  if (!e.positioned()) throw parse_rejected(full, e.kind);
+  throw parse_rejected(e.reason, e.line, e.column, full, e.kind);
+}
+
+// Undoes compilation back to a point. Compiling only appends; the slot tables may also be retyped.
+struct compile_checkpoint {
+  using parse_ctx = system::parse_context;
+  size_t cmds, locs, block_descs, string_pool, conversions, calls, data_slots, cmd_index_fields, dead_context_pushes, warnings;
+  std::vector<script_container::argument_data> args, saved, lists;
+  std::vector<std::string_view> types, stack_types;
+  std::vector<int64_t> scope_stack;
+  std::string_view scope_type_upvalue;
+  size_t unlimited_func_index;
+  // Resource peaks: rejected code must not leave its stack depth behind.
+  size_t max_stack_depth, max_child_saved, max_child_lists, max_child_args;
+  int64_t conversion_cost;
+  // The parse PRNG: rejected code must not shift the states of the chance sites after it.
+  prng::xoshiro256starstar::state prng_s;
+
+  compile_checkpoint(const container& c, const parse_ctx& x) :
+    cmds(c.cmds.size()), locs(c.locs.size()), block_descs(c.block_descs.size()), string_pool(c.string_pool.size()), conversions(c.conversions.size()), calls(c.calls.size()),
+    data_slots(x.data_slots.size()), cmd_index_fields(x.cmd_index_fields.size()), dead_context_pushes(x.dead_context_pushes.size()), warnings(x.warnings.size()),
+    args(c.args), saved(c.saved), lists(c.lists), types(c.types), stack_types(x.stack_types), scope_stack(x.scope_stack),
+    scope_type_upvalue(x.scope_type_upvalue), unlimited_func_index(x.unlimited_func_index),
+    max_stack_depth(x.max_stack_depth), max_child_saved(x.max_child_saved), max_child_lists(x.max_child_lists), max_child_args(x.max_child_args),
+    conversion_cost(x.conversion_cost), prng_s(x.prng_s) {}
+
+  void restore(container& c, parse_ctx& x) const {
+    c.cmds.resize(cmds);
+    c.locs.resize(std::min(locs, c.locs.size()));
+    c.block_descs.resize(block_descs);
+    c.string_pool.resize(string_pool);
+    c.conversions.resize(conversions);
+    c.calls.resize(calls);
+    c.args = args; c.saved = saved; c.lists = lists; c.types = types;
+    x.data_slots.resize(data_slots);
+    x.cmd_index_fields.resize(cmd_index_fields);
+    x.dead_context_pushes.resize(dead_context_pushes);
+    x.warnings.resize(std::min(warnings, x.warnings.size()));
+    x.stack_types = stack_types;
+    x.scope_stack = scope_stack;
+    x.scope_type_upvalue = scope_type_upvalue;
+    x.unlimited_func_index = unlimited_func_index;
+    x.max_stack_depth = max_stack_depth; x.max_child_saved = max_child_saved;
+    x.max_child_lists = max_child_lists; x.max_child_args = max_child_args;
+    x.conversion_cost = conversion_cost;
+    x.prng_s = prng_s;
+  }
+};
+
+// Everything the choice of an overload depends on besides the call itself.
+std::string resolution_key(const system::parse_context& x, const container& c, const system::command_block& block, const std::string_view& name) {
+  std::string key;
+  const auto text = [&](const std::string_view v) { const size_t n = v.size(); key.append(reinterpret_cast<const char*>(&n), sizeof(n)); key.append(v); };
+  const auto number = [&](const uint64_t v) { key.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
+  text(name); text(x.expected_type); text(x.scope_type_upvalue);
+  number(uint64_t(x.ftype)); number(x.prev_chaining); number(x.list_index_upvalue);
+  number(x.iterated_lists.size()); for (const auto id : x.iterated_lists) number(id);
+  number(x.scope_stack.size()); for (const auto id : x.scope_stack) text(x.stack_types[size_t(id)]);
+  const auto claimed = [&](const std::vector<const void*>& list) {
+    const auto cond = list.empty() ? system::command_block() : block.find("condition");
+    return !cond.empty() && std::find(list.begin(), list.end(), cond.data.data()) != list.end();
+  };
+  number(uint64_t(claimed(x.consumed_conditions)) | uint64_t(claimed(x.delegated_conditions)) << 1);
+  for (const auto* table : { &c.args, &c.saved, &c.lists }) {
+    number(table->size());
+    for (const auto& slot : *table) { text(c.get_string(slot.name)); text(slot.type); }
+  }
+  return key;
+}
 }
 
 const system::command_data* system::resolve_function(parse_ctx* ctx, container* scr, const command_block& block, const std::string_view& name) const {
@@ -593,23 +698,13 @@ const system::command_data* system::resolve_function(parse_ctx* ctx, container* 
     }
   }
 
-  struct candidate_result {
-    const command_data* data = nullptr;
-    parse_ctx ctx;
-    container scr;
-    int64_t cost = 0;
-    int64_t rank = 0;
-    bool exact_return = false;
-    size_t count = 0;
-  };
-
-  std::optional<candidate_result> best;
-  bool ambiguous = false;
   struct failure {
     std::string_view signature;
     parse_rejected error;
   };
   std::vector<failure> failures;
+  struct candidate { const command_data* data; int64_t return_cost; };
+  std::vector<candidate> candidates;
 
   // Try scoped candidates too. The winning one establishes the scope's type.
   const bool untyped_scope = type_is_element_view(current_scope);
@@ -632,85 +727,108 @@ const system::command_data* system::resolve_function(parse_ctx* ctx, container* 
       }
       return_conversion_cost = *ret_cost;
     }
+    candidates.push_back({ &data, return_conversion_cost });
+  }
 
-    parse_ctx test_ctx = *ctx;
-    container test_scr = *scr;
-    test_ctx.conversion_cost = 0;
-    emitter e{ this, &test_ctx, &test_scr };
+  const auto compile = [&](const command_data* data) {
+    ctx->conversion_cost = 0;
+    emitter e{ this, ctx, scr };
+    std::invoke(data->init, e, block);
+  };
 
-    try {
-      const size_t count = std::invoke(data.init, e, block);
-      // Charge more for converting arguments to keep integer arithmetic intact.
-      const int64_t cost = 2 * test_ctx.conversion_cost + return_conversion_cost;
-      int64_t rank = 0;
-      for (const auto arg_type : data.argument_types) {
-        const auto arith = arithmetic_types.find(std::string(arg_type));
-        rank += arith == arithmetic_types.end() ? 1000 : arith->second.priority;
+  // A single candidate leaves nothing to choose.
+  if (candidates.size() == 1 && failures.empty()) {
+    try { compile(candidates.front().data); }
+    catch (const parse_rejected&) { throw; }
+    catch (const std::exception& ex) { throw parse_rejected(ex.what()); }
+    return candidates.front().data;
+  }
+
+  const void* const node = block.data.data();
+  const bool cacheable = node >= ctx->blocks_begin && node < ctx->blocks_end;
+  std::string key;
+  if (cacheable) {
+    key = resolution_key(*ctx, *scr, block, name);
+    if (const auto known = ctx->resolved_calls.find(node); known != ctx->resolved_calls.end()) {
+      for (const auto& r : known->second) {
+        if (r.key != key) continue;
+        if (r.error) std::rethrow_exception(r.error);
+        const auto* data = static_cast<const command_data*>(r.data);
+        compile(data);
+        return data;
       }
-      // Break ties on the expected return type before arithmetic rank.
-      const bool exact_return = !type_is_void(ctx->expected_type) && data.return_type == ctx->expected_type;
-      const auto better = [&] {
-        if (cost != best->cost) return cost < best->cost;
-        if (exact_return != best->exact_return) return exact_return;
-        return rank < best->rank;
-      };
-      if (!best.has_value() || better()) {
-        best = candidate_result{ &data, std::move(test_ctx), std::move(test_scr), cost, rank, exact_return, count };
-        ambiguous = false;
-      } else if (cost == best->cost && exact_return == best->exact_return && rank == best->rank) {
-        ambiguous = true;
-      }
-    } catch (const parse_rejected& ex) {
-      failures.push_back({ data.function_signature, ex });
-    } catch (const std::exception& ex) {
-      failures.push_back({ data.function_signature, parse_rejected(ex.what()) });
     }
   }
 
-  if (!best.has_value()) {
-    if (failures.empty()) raise_error(std::format("Could not find function '{}' for scope type '{}'", name, current_scope));
-    // The most telling failure: the highest kind, then the one that got furthest into the source.
-    const auto rank = [](const parse_rejected& e) { return std::make_tuple(e.kind, e.positioned(), e.line, e.column); };
-    const failure* chosen = &failures.front();
-    for (const auto& f : failures) if (rank(f.error) > rank(chosen->error)) chosen = &f;
+  const command_data* best = nullptr;
+  int64_t best_cost = 0, best_rank = 0;
+  bool best_exact = false, ambiguous = false;
+  bool compiled = false;   // the container holds the best candidate's code
 
-    if (chosen->error.kind == rejection::return_type && !chosen->error.positioned()) {
-      if (failures.size() == 1) throw chosen->error;
-      std::string reasons;
-      for (const auto& f : failures) reasons += std::format("{}candidate '{}': {}", reasons.empty() ? "" : "; ", f.signature, f.error.what());
-      throw parse_rejected(std::format("Could not resolve function '{}' for scope type '{}': {}", name, current_scope, reasons), rejection::return_type);
+  const compile_checkpoint start(*scr, *ctx);
+  for (const auto& [data, return_cost] : candidates) {
+    if (compiled) { start.restore(*scr, *ctx); compiled = false; }
+    try {
+      compile(data);
+    } catch (const parse_rejected& ex) {
+      failures.push_back({ data->function_signature, ex });
+      start.restore(*scr, *ctx);
+      continue;
+    } catch (const std::exception& ex) {
+      failures.push_back({ data->function_signature, parse_rejected(ex.what()) });
+      start.restore(*scr, *ctx);
+      continue;
     }
+    // Charge more for converting arguments to keep integer arithmetic intact.
+    const int64_t cost = 2 * ctx->conversion_cost + return_cost;
+    int64_t rank = 0;
+    for (const auto arg_type : data->argument_types) {
+      const auto arith = arithmetic_types.find(std::string(arg_type));
+      rank += arith == arithmetic_types.end() ? 1000 : arith->second.priority;
+    }
+    // Break ties on the expected return type before arithmetic rank.
+    const bool exact_return = !type_is_void(ctx->expected_type) && data->return_type == ctx->expected_type;
+    const auto better = [&] {
+      if (cost != best_cost) return cost < best_cost;
+      if (exact_return != best_exact) return exact_return;
+      return rank < best_rank;
+    };
+    if (best == nullptr || better()) {
+      best = data; best_cost = cost; best_rank = rank; best_exact = exact_return;
+      ambiguous = false;
+      compiled = true;
+    } else {
+      if (cost == best_cost && exact_return == best_exact && rank == best_rank) ambiguous = true;
+      start.restore(*scr, *ctx);
+    }
+  }
 
-    // Other candidates that failed on an error of their own are worth listing; overloads of the
-    // wrong type are not.
-    std::string others;
-    if (chosen->error.kind == rejection::error) {
-      for (const auto& f : failures) {
-        if (&f == chosen || f.error.kind != rejection::error) continue;
-        if (f.error.reason == chosen->error.reason && f.error.line == chosen->error.line && f.error.column == chosen->error.column) continue;
-        others += std::format("{}'{}': {}", others.empty() ? "" : "; ", f.signature, f.error.what());
-      }
+  const auto remember = [&](const command_data* data, std::exception_ptr error) {
+    if (cacheable) ctx->resolved_calls[node].push_back({ std::move(key), data, std::move(error) });
+  };
+
+  if (best == nullptr) {
+    try {
+      raise_resolution_failure(failures, name, current_scope);
+    } catch (...) {
+      remember(nullptr, std::current_exception());
+      throw;
     }
-    if (others.empty()) throw chosen->error;
-    const auto& e = chosen->error;
-    const auto full = std::format("{} (other candidates of '{}': {})", e.what(), name, others);
-    if (!e.positioned()) throw parse_rejected(full, e.kind);
-    throw parse_rejected(e.reason, e.line, e.column, full, e.kind);
   }
 
   if (ambiguous) {
-    raise_error(std::format("Ambiguous overload for function '{}' in scope type '{}'", name, current_scope));
+    try {
+      raise_error(std::format("Ambiguous overload for function '{}' in scope type '{}'", name, current_scope));
+    } catch (...) {
+      remember(nullptr, std::current_exception());
+      throw;
+    }
   }
 
-  // Retain parser buffers when committing a candidate to keep token views valid.
-  best->ctx.rpn_ctx = std::move(ctx->rpn_ctx);
-  best->ctx.script_ast_ctx = std::move(ctx->script_ast_ctx);
-  best->ctx.script_ast_nodes = std::move(ctx->script_ast_nodes);
-  *ctx = std::move(best->ctx);
-  *scr = std::move(best->scr);
-  return best->data;
+  remember(best, nullptr);
+  if (!compiled) compile(best);
+  return best;
 }
-
 
 void system::scope_exit(parse_ctx* ctx, container* scr, const size_t count) const {
   for (size_t i = 0; i < count; ++i) {
@@ -779,20 +897,25 @@ void system::reserve_from_hint(container* scr, const size_t block_count, const s
   scr->string_pool.reserve(scr->string_pool.size() + token_bytes);
 }
 
+auto system::begin_description(const parse_ctx* ctx, const container* scr, const command_block& block) const -> description_start {
+  const bool has_position = !block.empty() && block.line() != 0;
+  return { scr->block_descs.size(), scr->cmds.size(), ctx->stack_types.size(),
+           has_position ? block.line() : ctx->source_line, has_position ? block.column() : ctx->source_column };
+}
+
 void system::setup_block_description(
   parse_ctx* ctx,
   container* scr,
   const std::string_view& token,
   const std::string_view& custom_desc,
-  const size_t start,
-  const size_t initial_cmd_start,
-  const container::description_node_kind explicit_kind
+  const description_start& start,
+  const container::description_node_kind explicit_kind,
+  const command_data* resolved
 ) const {
   using sv_t = script_container::string_ref;
   sv_t tok{};
   sv_t cd{};
   auto kind = explicit_kind;
-  bool effect = false;   // set for void functions/iterators via the registry lookup below
 
   if (token == "__empty_lvalue") {
     tok = { SIZE_MAX, SIZE_MAX };
@@ -815,9 +938,8 @@ void system::setup_block_description(
   }
 
   const int64_t scope_index = ctx->scope_stack.empty() ? -1 : ctx->scope_stack.back();
-  const size_t size = scr->block_descs.size() - start + 1;
+  const size_t size = scr->block_descs.size() - start.node + 1;
   const size_t index = scr->cmds.size()-1;
-  size_t cmd_start = initial_cmd_start == SIZE_MAX ? index : initial_cmd_start;
   if (kind == container::description_node_kind::unknown) {
     script_float_t number = 0;
     script_int_t integer = 0;
@@ -835,41 +957,28 @@ void system::setup_block_description(
       token == to_string(basicf::string_block) || token == to_string(basicf::object_block)
     ) {
       kind = container::description_node_kind::block;
-    } else {
-      const auto func = mfuncs.find(std::string(token));
-      if (func != mfuncs.end()) {
-        const command_data* found = nullptr;
-        for (const auto& data : func->second) {
-          if (data.expected_scope == ctx->current_scope_type()) { found = &data; break; }
-          if (found == nullptr && data.expected_scope == scope_type_name<void>()) found = &data;
-        }
-        if (found != nullptr) {
-          kind = found->description_kind;
-          effect = type_is_void(found->return_type);
-        }
-      } else if (!token.empty()) {
-        kind = container::description_node_kind::literal;
-      }
+    } else if (resolved != nullptr) {
+      kind = resolved->description_kind;
+    } else if (!token.empty()) {
+      kind = container::description_node_kind::literal;
     }
   }
 
+  const bool has_value = ctx->stack_types.size() > start.stack && !ctx->is_ignore();
   scr->block_descs.push_back({
-    tok, cd, size, 0, index, cmd_start, scr->cmds.size(), scope_index, ctx->description_placeholder_depth > 0, effect, kind
+    tok, cd, size, 0, index, start.cmd, scr->cmds.size(), scope_index, start.stack, has_value ? ctx->top() : std::string_view(), kind,
+    uint32_t(start.line), uint32_t(start.column)
   });
 
   const size_t current_index = scr->block_descs.size() - 1;
   size_t offset = 1;
   size_t counter = 0;
   while (offset < size) {
-    const auto& desc = scr->block_descs[current_index - offset];
-    cmd_start = std::min(cmd_start, desc.cmd_start);
-    offset += desc.size;
-
+    offset += scr->block_descs[current_index - offset].size;
     counter += 1;
   }
 
   scr->block_descs[current_index].args_count = counter;
-  scr->block_descs[current_index].cmd_start = cmd_start;
 
   // Children already own their locations. Stamp this node's trailing commands.
   const script_container::src_loc loc{ static_cast<uint32_t>(ctx->source_line), static_cast<uint32_t>(ctx->source_column) };
@@ -962,6 +1071,11 @@ basicf find_basicf_by_fp(function_t fp) noexcept {
   // `jumpinvalid` is emitted for nullable object-block children but labelled as a condjump.
   if (fp == &jumpinvalid) return basicf::condjump;
   return basicf::invalid;
+}
+
+detail::stack_effect detail::basic_stack_effect(const basicf id) noexcept {
+  const auto& info = insn_table[static_cast<size_t>(id)];
+  return { info.pops, info.pushes != push_kind::none || id == basicf::pushthis || id == basicf::pushprev || id == basicf::pushinvalid };
 }
 
 size_t system::push_basic_function(parse_ctx* ctx, container* scr, const basicf id, const int64_t arg) const {
@@ -1255,6 +1369,8 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
   const bool has_position = block.line() != 0;
   source_position_changer spc(ctx, has_position ? block.line() : ctx->source_line, has_position ? block.column() : ctx->source_column);
 
+  const auto node = begin_description(ctx, scr, block);
+
   const auto exp_t = ctx->expected_type;
   const bool any_type_expected = type_is_any_type(exp_t);
 
@@ -1277,7 +1393,7 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
           ctx->conversion_cost += int_to_float->cost;
         }
         else push_basic_function(ctx, scr, basicf::pushvalue, pack_float(v->n));
-        setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size());
+        setup_block_description(ctx, scr, block.name(), std::string_view(), node);
         return block.size();
       }
     }
@@ -1290,7 +1406,7 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
     if (block.string_literal()) {
       set_function_type sft(ctx, function_type::rvalue);
       push_string(ctx, scr, block.name());
-      setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size());
+      setup_block_description(ctx, scr, block.name(), std::string_view(), node);
       return 1;
     }
 
@@ -1304,7 +1420,7 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
     if (text::is_bool(funcname)) {
       set_function_type sft(ctx, function_type::rvalue);
       push_basic_function(ctx, scr, basicf::pushbool, text::as_bool(funcname));
-      setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size());
+      setup_block_description(ctx, scr, block.name(), std::string_view(), node);
       return 1;
     }
 
@@ -1315,14 +1431,14 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
     if (literal == integer_literal::valid) {
       set_function_type sft(ctx, function_type::rvalue);
       push_basic_function(ctx, scr, basicf::pushint, val);
-      setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size());
+      setup_block_description(ctx, scr, block.name(), std::string_view(), node);
       return 1;
     }
 
     if (script_float_t val; text::is_number(funcname, val)) {
       set_function_type sft(ctx, function_type::rvalue);
       push_basic_function(ctx, scr, basicf::pushvalue, pack_float(val));
-      setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size());
+      setup_block_description(ctx, scr, block.name(), std::string_view(), node);
       return 1;
     }
 
@@ -1343,28 +1459,26 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
         ) {
           set_function_type sft(ctx, function_type::rvalue);
           push_enum_literal(ctx, scr, std::string_view(), block.name());
-          setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size());
+          setup_block_description(ctx, scr, block.name(), std::string_view(), node);
           return 1;
         } else if (itr == mfuncs.end() && exp_t == utils::type_name<std::string_view>()) {
           set_function_type sft(ctx, function_type::rvalue);
           push_string(ctx, scr, block.name());
-          setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size());
+          setup_block_description(ctx, scr, block.name(), std::string_view(), node);
           return 1;
         } else if (itr == mfuncs.end() && any_type_expected) {
           set_function_type sft(ctx, function_type::rvalue);
           push_string(ctx, scr, block.name());
-          setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size());
+          setup_block_description(ctx, scr, block.name(), std::string_view(), node);
           return 1;
         } else if (itr == mfuncs.end()) raise_error(std::format("Could not find function '{}'", block.name()));
 
         set_function_type sft(ctx, function_type::rvalue);
         function_name_changer fnc(ctx, block.name());
 
-        const size_t cmd_start = scr->cmds.size();
         const command_data* data = resolve_function(ctx, scr, block, block.name());
-        (void)data;
         const size_t count = block.size();
-        setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size(), cmd_start);
+        setup_block_description(ctx, scr, block.name(), std::string_view(), node, container::description_node_kind::unknown, data);
         return count;
       }
 
@@ -1392,7 +1506,7 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
       if (has_invalid_func_name) {
         set_function_type sft(ctx, function_type::rvalue);
         push_string(ctx, scr, block.name());
-        setup_block_description(ctx, scr, block.name(), std::string_view(), scr->block_descs.size());
+        setup_block_description(ctx, scr, block.name(), std::string_view(), node);
         return 1;
       } else {
         return dispatch_node(ctx, scr, cb);
@@ -1415,11 +1529,9 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
     else if (type_is_string(exp_t)) curid = basicf::string_block;
     else if (type_is_void(exp_t)) curid = basicf::effect_block;
 
-    const size_t desc_start = scr->block_descs.size();
-    const size_t cmd_start = scr->cmds.size();
     const size_t count = fold_block(ctx, scr, block, curid);
     const auto cd = block.find(custom_description_constant);
-    setup_block_description(ctx, scr, to_string(curid), static_string_arg(cd, custom_description_constant), desc_start, cmd_start);
+    setup_block_description(ctx, scr, to_string(curid), static_string_arg(cd, custom_description_constant), node);
     return count;
   }
 
@@ -1432,26 +1544,22 @@ size_t system::dispatch_node_impl(parse_ctx* ctx, container* scr, const command_
     if (is_string_block) curid = basicf::string_block;
     if (is_object_block) curid = basicf::object_block;
 
-    const size_t desc_start = scr->block_descs.size();
-    const size_t cmd_start = scr->cmds.size();
     const size_t count = fold_block(ctx, scr, block, curid);
     const auto cd = block.find(custom_description_constant);
-    setup_block_description(ctx, scr, funcname, static_string_arg(cd, custom_description_constant), desc_start, cmd_start);
+    setup_block_description(ctx, scr, funcname, static_string_arg(cd, custom_description_constant), node);
     return count;
   }
 
-  const size_t desc_start = scr->block_descs.size();
-  const size_t cmd_start = scr->cmds.size();
   const std::string desc_name(prevname);
   const auto cd_before_resolve = block.find(custom_description_constant);
   const std::string custom_desc_before_resolve(static_string_arg(cd_before_resolve, custom_description_constant));
 
   function_name_changer fnc(ctx, prevname);
   set_function_type sft(ctx, function_type::lvalue);
-  resolve_function(ctx, scr, block, funcname);
+  const command_data* data = resolve_function(ctx, scr, block, funcname);
 
   if (is_subblock || is_condition || is_not_overriden) {
-    setup_block_description(ctx, scr, desc_name, custom_desc_before_resolve, desc_start, cmd_start);
+    setup_block_description(ctx, scr, desc_name, custom_desc_before_resolve, node, container::description_node_kind::unknown, data);
   }
 
   return block.size();
@@ -1463,6 +1571,11 @@ system::condition_claim::condition_claim(std::vector<const void*>& list, const c
 
 system::condition_claim::~condition_claim() noexcept {
   if (active) list->pop_back();
+}
+
+bool system::condition_consumed(const parse_ctx* ctx, const command_block& cond) noexcept {
+  const auto& list = ctx->consumed_conditions;
+  return !cond.empty() && std::find(list.begin(), list.end(), cond.data.data()) != list.end();
 }
 
 bool system::child_folds_own_condition(const command_block& child) const {
@@ -1499,11 +1612,9 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
     for (const auto& child : block.children()) guards_something = guards_something || child.name() != "condition";
     if (!guards_something) raise_error("'condition' guards an empty block; write it inside the block it should guard");
 
-    const auto claimed = [&](const std::vector<const void*>& list) {
-      return std::find(list.begin(), list.end(), cond.data.data()) != list.end();
-    };
-    if (!claimed(ctx->consumed_conditions)) {
-      const bool delegated = claimed(ctx->delegated_conditions);
+    if (!condition_consumed(ctx, cond)) {
+      const auto& list = ctx->delegated_conditions;
+      const bool delegated = std::find(list.begin(), list.end(), cond.data.data()) != list.end();
       const condition_claim consumed(ctx->consumed_conditions, cond);
       emitter e{this, ctx, scr};
       auto skip = e.make_label();
@@ -1518,6 +1629,11 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
         if (!delegated)
           raise_error(std::format("'condition' in '{}' would leave no value when false; a value can be skipped only inside ADD, MUL, AND, OR or a string or object block",
                                   block.name()));
+        // Convert here: past the merge the slot may hold the invalid element.
+        const auto exp_t = ctx->expected_type;
+        if (ctx->is<bool>() && exp_t == utils::type_name<script_int_t>()) setup_type_conversion<bool, script_int_t>(ctx, scr);
+        else if (ctx->is<bool>() && type_is_floating_point(exp_t)) convert_top_to_number(ctx, scr, block.name());
+        else if (!type_is_any_type(exp_t) && ctx->top() != exp_t && can_convert_implicitly(ctx->top(), exp_t)) setup_type_conversion(ctx, scr, ctx->top(), exp_t);
         e.jump_to(basicf::jump, end);
         e.bind(skip);
         push_basic_function(ctx, scr, basicf::pushinvalid, 0);   // the same slot as the value; no model change
@@ -1549,6 +1665,12 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
     else if (type_is_fundamental(exp_t) || is_arithmetic_type(exp_t)) curid = basicf::ADD;
     else if (type_is_string(exp_t)) curid = basicf::string_block;
     else curid = basicf::object_block;
+  }
+
+  // The fold opcodes only know numbers. A custom arithmetic type has its own reducer.
+  if ((curid == basicf::ADD || curid == basicf::MUL) && is_arithmetic_type(ctx->expected_type) && !type_is_fundamental(ctx->expected_type)) {
+    resolve_function(ctx, scr, block, curid == basicf::MUL ? to_string(curid) : arithmetic_block_for(ctx->expected_type));
+    return block.size();
   }
 
   if (curid == basicf::object_block) {
@@ -1586,7 +1708,7 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
       if (!any_object_expected && branch_type != exp_t)
         raise_error(std::format("Object block expects '{}', but child '{}' returns '{}'", exp_t, child.name(), branch_type));
       if (any_object_expected && result_type.empty()) result_type = branch_type;
-      ctx->pop();
+      const bool reachable = !has_value || can_fall_through;
       has_value = true;
 
       const bool may_be_invalid = child.nullable() || delegated;
@@ -1594,10 +1716,13 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
         scr->cmds.push_back(container::command(&jumpinvalid, INT64_C(0)));
         e.mark(skip_child, scr->cmds.size() - 1);
       }
+      // The first child names the type of the whole block.
+      if (reachable) convert_top_to(ctx, scr, result_type, std::format("Object block child '{}'", child.name()));
+      ctx->pop();
 
       e.jump_to(basicf::jump, end);
       if (has_condition || may_be_invalid) e.bind(skip_child);
-      can_fall_through = has_condition || may_be_invalid;
+      can_fall_through = reachable && (has_condition || may_be_invalid);
     }
 
     // Use the skipped-clause default when no child yields a value.
@@ -1719,6 +1844,9 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
     }
   }
 
+  size_t rows = 0;
+  for (const auto& child : block.children()) rows += size_t(!text::is_in_ignore_list(child.name()));
+
   size_t counter = conditional_arithmetic ? 1 : 0;
   size_t offset = 1;
   while (offset < block.size()) {
@@ -1798,9 +1926,14 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
     const size_t curarg = counter;
     counter += 1;
 
-    // Convert every operand of a floating-point fold, including the first.
-    if ((curid == basicf::ADD || curid == basicf::MUL) && ctx->is_integral() && type_is_floating_point(ctx->expected_type))
-      setup_type_conversion<int64_t, double>(ctx, scr);
+    // Convert every operand of a numeric fold, including the first.
+    if (curid == basicf::ADD || curid == basicf::MUL) {
+      const auto what = std::format("'{}' in '{}'", child.name(), to_string(curid));
+      // A lone bool stays a bool: nothing is folded, and the parent may want to reject it.
+      if (curarg == 0 && ctx->is<bool>() && rows == 1) {}
+      else if (type_is_floating_point(ctx->expected_type)) convert_top_to_number(ctx, scr, what);
+      else if (!ctx->is_fundamental() && !ctx->is<bool>()) raise_error(std::format("{} returns '{}', but a number is expected", what, ctx->top()));
+    }
 
     // Require a bool for every operand that feeds a short-circuit jump.
     if ((boolean_and_block || boolean_or_block) && !ctx->is<bool>())
@@ -1811,10 +1944,6 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
       else if (boolean_or_block) e.jump_to(basicf::condjumpt_get, end);
 
       continue;
-    }
-
-    if (ctx->is<bool>() && !(boolean_and_block || boolean_or_block)) {
-      setup_type_conversion<bool, double>(ctx, scr);
     }
 
     // Use emit() for the fold instruction and its stack effect.
@@ -1903,40 +2032,16 @@ std::string blank_row(std::string text) {
 }
 
 namespace {
-// Rollback truncates append-only vectors and restores tables that can be retyped.
-struct row_checkpoint {
-  size_t cmds, locs, block_descs, string_pool, data_slots, cmd_index_fields, dead_context_pushes;
-  // Resource peaks: a rejected row must not leave its stack depth behind for the rows after it.
-  size_t max_stack_depth, max_child_saved, max_child_lists, max_child_args;
+// A streamed row also finishes the container, so its limits go back too.
+struct row_checkpoint : compile_checkpoint {
   size_t c_max_stack, c_max_saved, c_max_lists, c_max_args;
-  // The parse PRNG: a rejected row must not shift the states of the chance sites after it.
-  prng::xoshiro256starstar::state prng_s;
-  std::vector<script_container::argument_data> args, saved, lists;
-  std::vector<std::string_view> types, stack_types;
-  std::vector<int64_t> scope_stack;
 
-  row_checkpoint(const container& c, const system::parse_context& ctx) :
-    cmds(c.cmds.size()), locs(c.locs.size()), block_descs(c.block_descs.size()), string_pool(c.string_pool.size()),
-    data_slots(ctx.data_slots.size()), cmd_index_fields(ctx.cmd_index_fields.size()), dead_context_pushes(ctx.dead_context_pushes.size()),
-    max_stack_depth(ctx.max_stack_depth), max_child_saved(ctx.max_child_saved), max_child_lists(ctx.max_child_lists), max_child_args(ctx.max_child_args),
-    c_max_stack(c.max_stack), c_max_saved(c.max_saved), c_max_lists(c.max_lists), c_max_args(c.max_args), prng_s(ctx.prng_s),
-    args(c.args), saved(c.saved), lists(c.lists), types(c.types), stack_types(ctx.stack_types), scope_stack(ctx.scope_stack) {}
+  row_checkpoint(const container& c, const system::parse_context& ctx) : compile_checkpoint(c, ctx),
+    c_max_stack(c.max_stack), c_max_saved(c.max_saved), c_max_lists(c.max_lists), c_max_args(c.max_args) {}
 
   void restore(container& c, system::parse_context& ctx) const {
-    c.cmds.resize(cmds);
-    c.locs.resize(std::min(locs, c.locs.size()));
-    c.block_descs.resize(block_descs);
-    c.string_pool.resize(string_pool);
-    c.args = args; c.saved = saved; c.lists = lists; c.types = types;
-    ctx.data_slots.resize(data_slots);
-    ctx.cmd_index_fields.resize(cmd_index_fields);
-    ctx.dead_context_pushes.resize(dead_context_pushes);
-    ctx.stack_types = stack_types;
-    ctx.scope_stack = scope_stack;
-    ctx.max_stack_depth = max_stack_depth; ctx.max_child_saved = max_child_saved;
-    ctx.max_child_lists = max_child_lists; ctx.max_child_args = max_child_args;
+    compile_checkpoint::restore(c, ctx);
     c.max_stack = c_max_stack; c.max_saved = c_max_saved; c.max_lists = c_max_lists; c.max_args = c_max_args;
-    ctx.prng_s = prng_s;
   }
 };
 }
@@ -1980,6 +2085,9 @@ std::tuple<tavl::event, tavl::error> system::parse_streamed_row(tavl::parser& p,
     reserve_from_hint(&c, output.size(), ctx.rpn_ctx.token_storage.bytes);
 
     command_block script_cmds{std::span<rpn_conversion_ctx::block>(output), &ctx.rpn_ctx.token_storage};
+    ctx.resolved_calls.clear();
+    ctx.blocks_begin = output.data();
+    ctx.blocks_end = output.data() + output.size();
     {
       set_expected_type set(&ctx, ctx.return_type);
       dispatch_node(&ctx, &c, script_cmds);
@@ -2104,7 +2212,7 @@ std::tuple<int32_t, int32_t, system::command_data::associativity, system::comman
 }
 
 system::parse_context::parse_context() noexcept :
-  ftype(function_type::lvalue), nest_level(0), source_line(0), source_column(0), unlimited_func_index(SIZE_MAX), list_index_upvalue(SIZE_MAX), prev_chaining(0), description_placeholder_depth(0),
+  ftype(function_type::lvalue), nest_level(0), source_line(0), source_column(0), unlimited_func_index(SIZE_MAX), list_index_upvalue(SIZE_MAX), prev_chaining(0),
   max_stack_depth(0), max_child_saved(0), max_child_lists(0), max_child_args(0), max_stack_limit(context::stack_size), max_saved_limit(context::local_vars_size), conversion_cost(0), initialized(false)
 {}
 

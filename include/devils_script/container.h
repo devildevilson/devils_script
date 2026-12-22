@@ -9,6 +9,7 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
@@ -22,8 +23,8 @@
 //
 // A `container` owns bytecode-like commands, source-backed strings, argument/saved/list
 // metadata, and a parallel description tree. `process()` executes the commands against a
-// mutable `context`; `describe()` walks the description tree and partially evaluates nodes
-// where the current context makes that possible.
+// mutable `context`; `describe()` walks the description tree, evaluates every node it can on a copy of
+// the context and says why the others have no value.
 //
 // The command and description arrays are intentionally kept in lockstep for executable
 // instructions. Higher-level block descriptions reference command ranges instead of owning
@@ -47,6 +48,7 @@ struct packet_block_plan;
 struct packet_column;
 struct batch_binding;
 struct column_fold;
+struct describer;
 // A caller-registered pure operation: its exact scalar thunk and its column fold.
 struct batch_fold_binding {
   function_t scalar;
@@ -272,7 +274,7 @@ struct container : public script_container {
     instruction
   };
 
-  // Prefix-order node referencing its bytecode range.
+  // Post-order node (children before their parent, the root last) referencing its bytecode range.
   struct block_description {
     script_container::string_ref name;
     script_container::string_ref custom_description;
@@ -282,9 +284,34 @@ struct container : public script_container {
     size_t cmd_start;
     size_t cmd_end;
     int64_t scope_index;
-    bool placeholder;
-    bool effect;   // node is a void function/iterator: skip evaluation during describe()
+    size_t stack_size;       // operand slots of the frame below this node
+    std::string_view type;   // type of the value it leaves, empty if it leaves none
     description_node_kind kind;
+    uint32_t line, column;
+  };
+
+  // Stack effect of the instructions find_basicf_by_fp does not know. describe() has to step over a call
+  // without making it, so every emitter of such an instruction notes it here.
+  struct call_info {
+    enum class kind : uint8_t {
+      call,       // operands on top, `arg` is the scope slot
+      iterator,   // followed by `operands` callback ends, `arg` is the scope slot
+      guard,      // `?=`: jumps past the body when the scope on top is invalid
+      in_place,   // checks or replaces the top slot
+      draw,       // works on the slots from the first half of `arg` up
+      trap        // only ever throws
+    };
+    enum class problem : uint8_t { none, scope, argument };
+    using check_t = problem (*)(const context*, int64_t scope_slot, bool named);
+
+    function_t fp = nullptr;
+    kind type = kind::call;
+    uint8_t operands = 0;
+    bool named = false;    // the command name lies above the operands
+    bool pushes = false;
+    bool scoped = false;
+    bool list = false;     // the scope is a script list
+    check_t check = nullptr;
   };
 
   enum class description_value_state {
@@ -293,6 +320,24 @@ struct container : public script_container {
     placeholder
   };
 
+  // Whether the script would run this node now. Inside an iterator or a list operation: for an element
+  // it visits. `unknown` depends on a value the description does not have.
+  enum class description_applies { no, unknown, yes };
+
+  // Why a node shows no value (or an opened scope no result).
+  enum class description_reason {
+    none,
+    no_value,       // the node never leaves one
+    effect,         // an effect: described, not performed
+    per_element,    // differs from element to element
+    random,         // depends on a roll that is not revealed
+    invalid_scope,  // called on an object that is not there
+    failed,         // threw, see `error`
+    depends         // needs the value of a node that has none
+  };
+
+  static constexpr size_t no_iteration = SIZE_MAX;
+
   struct description_entry {
     size_t node;
     std::string_view name;
@@ -300,18 +345,39 @@ struct container : public script_container {
     size_t nest_level;
     description_node_kind kind;
     description_value_state state;
-    any_stack value;
+    any_stack value;    // for a node that opens a scope, the object
     any_stack scope;
     std::string error;
+
+    any_stack result;   // what the node leaves to its parent; same as `value` unless it opens a scope
+    std::string_view type;   // compile-time type of `result`, known even when the value is not
+    description_applies applies = description_applies::yes;
+    description_reason reason = description_reason::none;
+    std::optional<script_float_t> chance;   // probability of this branch of `random`
+    size_t iteration = no_iteration;   // element number, see describe_options::iterations
+    const container* script = nullptr;   // `node` belongs to it; differs inside `execute`
+    uint32_t line = 0, column = 0;
   };
 
   using description_callback_t = std::function<void(const description_entry&)>;
 
+  struct describe_options {
+    // Show the outcome the next process() call on this context would roll.
+    bool reveal_random = false;
+    // Debugging: repeat the body of a value iterator or list operation for its first elements.
+    size_t iterations = 0;
+    // The compiled form of a script called through `execute`, to describe what is inside. Return null
+    // to leave it closed.
+    std::function<const container*(const script_container&)> find_container;
+    // How many scripts deep `execute` is opened.
+    size_t execute_depth = 8;
+  };
+
   // Producing description node per command, or SIZE_MAX if it has none.
   std::vector<size_t> cmd_node;
   std::vector<block_description> block_descs;
-  std::vector<size_t> description_cmd_index_offsets;
-  std::vector<size_t> description_cmd_index_nodes;
+  std::vector<call_info> calls;
+  void note_call(const call_info& info);
 
   container() noexcept;
   script_container strip_description() const&;
@@ -320,7 +386,11 @@ struct container : public script_container {
   void make_table(context* ctx, std::vector<std::tuple<any_stack, any_stack>> &table) const;
   void make_table(context* ctx, node_view& viewer) const;
   void build_description_index();
+  // Visits every node once, parents first, including branches the script would not take and the bodies
+  // of iterators and effects. Works on a copy of the context and performs no effects, but calls the
+  // value functions of branches a real run would skip: they must not change anything.
   void describe(context* ctx, const description_callback_t& fn) const;
+  void describe(context* ctx, const describe_options& options, const description_callback_t& fn) const;
   // Names a basic handler or uses its producing node for a user function.
   std::string_view get_command_name(const size_t index) const;
 };

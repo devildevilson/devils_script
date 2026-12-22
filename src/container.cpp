@@ -1,5 +1,6 @@
 #include "devils_script/container.h"
 #include "devils_script/prng.h"
+#include "builtin_ops.h"
 #include "packet_block.h"
 #include "profile_run.h"
 
@@ -12,7 +13,7 @@
 #include <iostream>
 #include <utility>
 
-// Executes compiled scripts and implements description and disassembly.
+// Executes compiled scripts and disassembles them. describe() is in describe.cpp.
 //
 // Root execution starts with an empty operand stack. Nested calls reuse the caller's context
 // with shifted frame bases, so the same entry check validates their available storage. A command
@@ -22,11 +23,9 @@
 // intermediate values in columns until the exit; between regions each context runs on its own. Each group's mask describes the contexts that reached it. Error reporting
 // still follows the input order, including when a later row reaches its failure first.
 //
-// Description walks a copy of the context and samples values at the command indices recorded
-// by the compiler. It evaluates arguments while skipping effects. Void iterator effects own
-// callback ranges that must also be skipped. Disassembly recovers names from the opcode table
-// and the innermost producing description node. The callback view runs a command range on the
-// caller's context and derives a reproducible roll stream for each invocation.
+// Disassembly recovers names from the opcode table and the innermost producing description node. The
+// callback view runs a command range on the caller's context and derives a reproducible roll stream for
+// each invocation.
 
 namespace devils_script {
 namespace {
@@ -284,8 +283,7 @@ void container::shrink_to_fit() {
   script_container::shrink_to_fit();
   cmd_node.shrink_to_fit();
   block_descs.shrink_to_fit();
-  description_cmd_index_offsets.shrink_to_fit();
-  description_cmd_index_nodes.shrink_to_fit();
+  calls.shrink_to_fit();
 }
 
 void shrink_to_fit(std::span<script_container> scripts) {
@@ -294,17 +292,6 @@ void shrink_to_fit(std::span<script_container> scripts) {
 
 void shrink_to_fit(std::span<container> scripts) {
   for (auto& script : scripts) script.shrink_to_fit();
-}
-
-void container::make_table(context* ctx, std::vector<std::tuple<any_stack, any_stack>>& table) const {
-  table.assign(block_descs.size(), {});
-  describe(ctx, [&](const description_entry& entry) {
-    table[entry.node] = std::make_tuple(entry.value, entry.scope);
-  });
-}
-
-void container::make_table(context* ctx, node_view& viewer) const {
-  make_table(ctx, viewer.table);
 }
 
 void container::build_description_index() {
@@ -321,200 +308,6 @@ void container::build_description_index() {
     for (size_t i = bd.cmd_start; i <= bd.cmd_index && i < cmds.size(); ++i)
       if (span < best_span[i]) { best_span[i] = span; cmd_node[i] = node; }
   }
-
-  description_cmd_index_offsets.assign(cmds.size() + 1, 0);
-  description_cmd_index_nodes.clear();
-
-  for (size_t node = 0; node < block_descs.size(); ++node) {
-    const auto& bd = block_descs[node];
-    if (bd.cmd_start >= cmds.size()) continue;
-    if (bd.cmd_start == bd.cmd_index) continue;
-    description_cmd_index_offsets[bd.cmd_start + 1] += 1;
-  }
-
-  for (size_t i = 1; i < description_cmd_index_offsets.size(); ++i)
-    description_cmd_index_offsets[i] += description_cmd_index_offsets[i - 1];
-
-  description_cmd_index_nodes.resize(description_cmd_index_offsets.back());
-  auto cursor = description_cmd_index_offsets;
-  for (size_t node = 0; node < block_descs.size(); ++node) {
-    const auto& bd = block_descs[node];
-    if (bd.cmd_start >= cmds.size()) continue;
-    if (bd.cmd_start == bd.cmd_index) continue;
-    description_cmd_index_nodes[cursor[bd.cmd_start]++] = node;
-  }
-}
-
-void container::describe(context* ctx, const description_callback_t& fn) const {
-  struct eval_entry {
-    bool visited = false;
-    bool has_value = false;
-    any_stack value;
-    any_stack scope;
-    std::string error;
-  };
-
-  std::vector<eval_entry> table(block_descs.size());
-  // A top-level run on a private copy with a clean frame, and the list slots and stack room the script
-  // needs, whatever state the caller's context is in.
-  context work = *ctx;
-  work.profile = nullptr;
-  work.current_script = this;
-  work.current_index = 0;
-  work.frame_base = work.arg_base = work.saved_base = work.list_base = 0;
-  work.execute_depth = 0;
-  work.callback_calls = 0;
-  work.stack.resize(0);
-  if (work.stack._data.size() < max_stack) { work.stack._data.resize(max_stack); work.stack._types.resize(max_stack); }
-  if (work.saved_stack._data.size() < max_saved) {
-    work.saved_stack._data.resize(max_saved);
-    work.saved_stack._types.resize(max_saved);
-    work.saved_stack._size = max_saved;
-  }
-  work.lists.reserve(std::max(max_lists, lists.size()));
-  if (work.lists.size() < lists.size()) work.lists.resize(lists.size());
-  work.list_types.resize(work.lists.size());
-  work.describing = true;
-  bool stopped = false;
-
-  // The iterator opcode precedes its embedded callback sections.
-  const auto is_effect_iterator = [&](const size_t i, const block_description& bd) {
-    return i == bd.cmd_start && bd.cmd_index > i && i + 1 < cmds.size() && find_basicf_by_fp(cmds[i + 1].fp) == basicf::jump &&
-           cmds[i + 1].arg > int64_t(i + 1) && cmds[i + 1].arg <= int64_t(bd.cmd_index) + 1;
-  };
-
-  // Evaluate argument commands even for a node whose effect is skipped.
-  const auto cmd_is_effect = [&](const size_t i) {
-    const size_t n = i < cmd_node.size() ? cmd_node[i] : SIZE_MAX;
-    if (n == SIZE_MAX || !block_descs[n].effect) return false;
-    const auto& bd = block_descs[n];
-    if (bd.cmd_index == i) return true;
-    return is_effect_iterator(i, bd);
-  };
-  // Resume past the skipped command or the entire iterator body.
-  const auto skip_effect = [&](const size_t i) -> size_t {
-    const auto& bd = block_descs[cmd_node[i]];
-    return is_effect_iterator(i, bd) ? bd.cmd_index + 1 : i + 1;
-  };
-
-  size_t counter = 0;
-  for (size_t i = 0; i < cmds.size(); ++i) {
-    const bool reached = !stopped && i >= work.current_index;
-    bool ok = reached;
-    std::string error;
-
-    if (reached && !cmd_is_effect(i)) {
-      context before = work;
-      try {
-        const auto& cmd = cmds[i];
-        std::invoke(cmd.fp, cmd.arg, &work, this);
-        work.current_index += 1;
-      } catch (const std::exception& e) {
-        // Further instructions would read a stack missing this command's result.
-        ok = false;
-        error = e.what();
-        work = std::move(before);
-        stopped = true;
-      } catch (...) {
-        ok = false;
-        error = "unknown evaluation error";
-        work = std::move(before);
-        stopped = true;
-      }
-      if (stopped) {
-        // Values sampled at the beginning of an unfinished parent are not its result.
-        for (size_t n = 0; n < table.size(); ++n) {
-          if (block_descs[n].cmd_index >= i) {
-            table[n].has_value = false;
-            table[n].error = error;
-          }
-        }
-      }
-    } else if (reached) {
-      work.current_index = skip_effect(i);
-    }
-
-    const auto record = [&](const size_t node) {
-      auto& entry = table[node];
-      if (entry.has_value) return;
-      entry.visited = reached;
-      if (ok && reached && !cmd_is_effect(i) && work.stack.size() > 0) {
-        entry.has_value = true;
-        entry.value = work.stack.get<any_stack>();
-        const auto si = block_descs[node].scope_index;
-        if (si >= 0 && !work.stack.invalid(si)) entry.scope = work.stack.get<any_stack>(si);
-      } else if (!error.empty()) {
-        entry.error = error;
-      }
-    };
-
-    // Command name for matching: basic ops from the fp, user functions from the producing node.
-    const auto cmd_name = [&](const size_t k) -> std::string_view {
-      const basicf bf = find_basicf_by_fp(cmds[k].fp);
-      if (bf != basicf::invalid) return to_string(bf);
-      return k < cmd_node.size() && cmd_node[k] != SIZE_MAX ? get_string(block_descs[cmd_node[k]].name) : std::string_view();
-    };
-
-    if (description_cmd_index_offsets.size() == cmds.size() + 1) {
-      for (size_t offset = description_cmd_index_offsets[i]; offset < description_cmd_index_offsets[i + 1]; ++offset) {
-        const size_t node = description_cmd_index_nodes[offset];
-        if (get_string(block_descs[node].name) != cmd_name(i)) continue;
-        record(node);
-      }
-    } else {
-      for (size_t node = 0; node < block_descs.size(); ++node) {
-        const auto& bd = block_descs[node];
-        if (bd.cmd_start != i || bd.cmd_start == bd.cmd_index) continue;
-        if (get_string(bd.name) != cmd_name(i)) continue;
-        record(node);
-      }
-    }
-
-    while (counter < block_descs.size() && i == block_descs[counter].cmd_index) {
-      record(counter);
-      counter += 1;
-    }
-  }
-
-  const auto traverse = [&](const auto& self, const size_t offset, const size_t nest_level) -> bool {
-    const auto& desc = block_descs[offset];
-    const auto& val = table[offset];
-
-    const auto state = desc.placeholder
-      ? description_value_state::placeholder
-      : (val.has_value ? description_value_state::value : description_value_state::unavailable);
-
-    description_entry entry{
-      offset,
-      get_string(desc.name),
-      get_string(desc.custom_description),
-      nest_level,
-      desc.kind,
-      state,
-      val.value,
-      val.scope,
-      val.error
-    };
-
-    std::invoke(fn, entry);
-    if (!entry.custom_description.empty()) return true;
-
-    const size_t stack_start = offset >= desc.size ? offset - desc.size + 1 : 0;
-    std::vector<size_t> children;
-    size_t child_offset = 1;
-    while (child_offset < desc.size) {
-      const size_t child = offset - child_offset;
-      if (child < stack_start) break;
-      children.push_back(child);
-      child_offset += block_descs[child].size;
-    }
-
-    std::reverse(children.begin(), children.end());
-    for (const size_t child : children) self(self, child, nest_level + 1);
-    return true;
-  };
-
-  if (!block_descs.empty()) traverse(traverse, block_descs.size() - 1, 0);
 }
 
 std::string_view script_container::get_string(const size_t start, const size_t count) const {
@@ -535,6 +328,11 @@ std::string_view script_container::get_name() const {
 
 void script_container::note_conversion(const function_t fp, const std::string_view from, const std::string_view to) {
   if (find_conversion(fp) == nullptr) conversions.push_back(conversion_info{ fp, from, to });
+}
+
+void container::note_call(const call_info& info) {
+  for (const auto& known : calls) if (known.fp == info.fp) return;
+  calls.push_back(info);
 }
 
 const script_container::conversion_info* script_container::find_conversion(const function_t fp) const noexcept {
@@ -641,6 +439,7 @@ void container_view::process(context* ctx) const {
     ~frame_state_guard() { ctx->prng_state = state; }
   } frame_state{ ctx, ctx->prng_state };
   ctx->prng_state = prng::mix(frame_state.state, ++ctx->callback_calls);
+  if (ctx->describer != nullptr) [[unlikely]] return detail::describe_callback(*this, ctx);
   if (ctx->profile != nullptr) [[unlikely]] {
     ctx->current_index = start;
     return detail::run_profiled(*scr, ctx, end);

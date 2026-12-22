@@ -1,5 +1,11 @@
 #include "test_helpers.h"
 
+static double described_id(object_ref o) { return double(o.id); }
+static object_ref described_next(object_ref o) { return object_ref{ o.id + 1 }; }
+static void described_pay(object_ref, double, double) {}
+static double described_rank(scope3) { return 5.0; }
+static void described_befriend(object_ref, object_ref) {}
+
 TEST_CASE("Script description evaluation") {
   using kind = ds::container::description_node_kind;
   using state = ds::container::description_value_state;
@@ -43,30 +49,32 @@ TEST_CASE("Script description evaluation") {
     CHECK(found_unavailable);
   }
 
-  SUBCASE("iterator children are placeholders") {
+  SUBCASE("iterator bodies are described for an unknown element") {
     ds::system sys;
     sys.init_basic_functions();
     sys.init_math();
     sys.register_function_iter<&func6>("func6", { "value" });
+    sys.register_function<&described_rank>("rank");
 
-    const auto cont = sys.parse<double, scope2>("script", "{ func6 = { value = 5 + 5 } }");
-    CHECK(cont.description_cmd_index_offsets.size() == cont.cmds.size() + 1);
-    CHECK(cont.description_cmd_index_nodes.size() > 0);
+    const auto cont = sys.parse<double, scope2>("script", "{ func6 = { value = rank + 5 } }");
 
     ds::context ctx;
     ctx.set_arg(0, scope2{});
 
     bool iterator_value = false;
     bool child_placeholder = false;
+    bool constant_child = false;
     cont.describe(&ctx, [&](const ds::container::description_entry& entry) {
       if (entry.name == "func6" && entry.kind == kind::iterator && entry.state == state::value && entry.value.is<double>())
         iterator_value = entry.value.get<double>() == 10.0;
       if (entry.kind == kind::argument && entry.state == state::placeholder)
         child_placeholder = true;
+      if (entry.name == "5") constant_child = entry.state == state::value;
     });
 
     CHECK(iterator_value);
     CHECK(child_placeholder);
+    CHECK(constant_child);
   }
 
   SUBCASE("node kinds cover common script forms") {
@@ -117,6 +125,37 @@ TEST_CASE("Script description evaluation") {
       saw_effect = saw_effect || (entry.name == "object_effect" && entry.kind == kind::effect && entry.state == state::unavailable);
     }));
     CHECK(saw_effect);
+  }
+
+  SUBCASE("arguments of a skipped effect do not shift later scopes") {
+    ds::system sys;
+    sys.init_basic_functions();
+    sys.init_math();
+    sys.register_function<&described_id>("id");
+    sys.register_function<&described_next>("next");
+    sys.register_function<&described_pay>("pay");
+    sys.register_function<&described_befriend>("befriend");
+
+    // The value of `id` inside the last `next`, which is object 2 in every script.
+    const auto last_id = [&](const std::string& text) {
+      const auto cont = sys.parse<void, object_ref>("script", text);
+      ds::context ctx;
+      ctx.set_arg(0, object_ref{ 1 });
+      double value = -1.0;
+      cont.describe(&ctx, [&](const ds::container::description_entry& entry) {
+        CHECK_MESSAGE(entry.error.empty(), text, ": ", entry.error);
+        if (entry.name == "id") value = entry.state == state::value && entry.value.is<double>() ? entry.value.get<double>() : -1.0;
+      });
+      return value;
+    };
+
+    CHECK(last_id("{ next = { pay = { id, 1.0 } } }") == 2.0);
+    // The leftover had another type: everything after the effect was unavailable.
+    CHECK(last_id("{ pay = { 5.0, 6.0 }, next = { pay = { id, 1.0 } } }") == 2.0);
+    // The leftover was an object: later scopes read it instead of their own.
+    CHECK(last_id("{ befriend = next.next.next, next = { pay = { id, 1.0 } } }") == 2.0);
+    CHECK(last_id("{ befriend = this, befriend = next.next, next = { befriend = this, pay = { id, 1.0 } } }") == 2.0);
+    CHECK(last_id("{ select = { { condition = id > 0, befriend = next.next }, { pay = { 1.0, 2.0 } } }, next = { pay = { id, 1.0 } } }") == 2.0);
   }
 
   SUBCASE("custom_description folds described children") {
