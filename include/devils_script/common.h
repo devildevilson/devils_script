@@ -261,7 +261,7 @@ constexpr bool valid_stack_el_type_v = (sizeof(utils::void_or_t<std::remove_cvre
 template <auto f>
 inline constexpr bool fn_is_set = !std::is_same_v<std::integral_constant<decltype(f), f>, std::integral_constant<decltype(f), decltype(f)(nullptr)>>;
 
-// Object equality (see the header): operator== where the type has one, bytes otherwise.
+// Same-typed value equality (see the header). Objects use operator== where the type has one, bytes otherwise.
 using equality_fn_t = bool (*)(const char*, const char*);
 namespace detail {
 template <typename T>

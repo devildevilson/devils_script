@@ -441,6 +441,18 @@ public:
     ~push_list_index_upvalue() noexcept;
   };
 
+  // Infers the scope type of an untyped value from its own block only.
+  class scope_type_inference {
+  public:
+    explicit scope_type_inference(parse_ctx* ctx) noexcept;
+    ~scope_type_inference() noexcept;
+    scope_type_inference(const scope_type_inference&) = delete;
+    scope_type_inference& operator=(const scope_type_inference&) = delete;
+  private:
+    parse_ctx* ctx;
+    std::string_view prev;
+  };
+
   class change_chain_index {
   public:
     parse_ctx* ctx;

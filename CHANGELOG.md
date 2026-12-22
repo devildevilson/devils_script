@@ -33,6 +33,16 @@ All notable changes to this project are documented here. The format is based on
   disassembler decodes floating-point constants at the configured width.
 - `prng_normalize` uses `std::bit_cast<double>` to interpret the generated bits.
 - The equality registry takes ownership of a new table before publishing it to readers.
+- A false `condition` on an effect in a string block, such as `ctx_save`, skips that effect. It
+  previously restarted the script and never finished.
+- A named argument whose expression produces no value is a compile error. The compiler previously
+  recursed without end.
+- `ctx_save` and `ctx_set` reject an expression that produces no value. They previously stored an
+  unrelated stack value, and unsafe mode could read outside the stack.
+- Each untyped `ctx:arg` and `ctx:saved` block infers its scope type on its own, so a script can use
+  arguments of different object types. A block that does not use its scope leaves the argument untyped.
+- `==` and `!=` between two untyped values compare floats within the epsilon and strings by content,
+  like `switch` and `is_in`. They previously compared the stored bytes.
 - `describe()` excludes iterator and list callback commands from the caller's active profile.
 - `dump_registered_functions()` reports the correct fixed arity for functions with two named arguments.
 - The overload diagnostic test uses the compiler's spelling of the script integer type on GCC and Clang.

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -47,6 +48,13 @@ void detail::record_equality(const std::string_view type, const equality_fn_t fn
 }
 
 bool stack_values_equal(const std::string_view type, const char* a, const char* b) {
+  if (type_is_floating_point(type))
+    return std::abs(detail::load_stack_bytes<script_float_t>(a) - detail::load_stack_bytes<script_float_t>(b)) < float_equality_epsilon;
+  if (type_is_string(type)) {
+    const auto s1 = detail::load_stack_bytes<std::string_view>(a), s2 = detail::load_stack_bytes<std::string_view>(b);
+    // The same view needs no content check; an invalid element must not be dereferenced.
+    return s1.size() == s2.size() && (s1.data() == s2.data() || s1 == s2);
+  }
   if (const auto* cur = equality_current.load(std::memory_order_acquire))
     for (const auto& [name, f] : *cur) if (name.data() == type.data() || name == type) return f(a, b);
   return memcmp(a, b, MAXIMUM_STACK_VAL_SIZE) == 0;

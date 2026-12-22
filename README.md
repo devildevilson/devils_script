@@ -637,6 +637,9 @@ type when it runs. A typed operation reports a mismatch when a branch skips the 
 contains values of a different type from a previous run. Call `context::create_lists()` to start a
 run with empty lists.
 
+Values whose type is known only at run time, such as two `ctx:arg` reads, compare like typed ones when
+their types match: floats within the epsilon, strings by content. Values of different types are unequal.
+
 Object values are compared (`==`, `!=`, `switch`, `is_in`, `remove_from`) with the type's
 `operator==` when it has one, and by their bytes otherwise — padding included, so a handle without
 `operator==` should have none. Types in registered signatures (results, scopes, arguments, iterator

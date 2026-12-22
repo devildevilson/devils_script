@@ -130,7 +130,7 @@ size_t system::parse_args(
   using cur_arg_type = final_stack_el_t<Arg>;
   constexpr bool is_optional = utils::is_optional_v<cur_arg_type>;
 
-  const auto& curfname = ctx->function_names.back();
+  const auto curfname = ctx->function_names.back();
 
   if (block.empty()) return offset;
   if (command_block cb(block, offset); cb.name() == custom_description_constant) {
@@ -162,6 +162,8 @@ size_t system::parse_args(
 
   if (next_size == 0) return 0;
   if (ctx->is_ignore()) {
+    // A positional effect gives way to the next child; a name always finds the same one.
+    if (!func_args_names.empty()) raise_error(std::format("Argument '{}' of function '{}' produces no value", func_args_names[index], curfname));
     if (command_block cb(block, offset + next_size); cb.empty() && index == 0) 
       raise_error(std::format("Seems like there is no data except block that returns 'ignore_value' - it is very dangerous in this language design, function: '{}'", block.name()));
     while (ctx->pop_while_ignore()) {}
@@ -186,7 +188,7 @@ size_t system::parse_args(parse_ctx* ctx, container* scr, const command_block& b
   using cur_arg_type = final_stack_el_t<utils::function_argument_type<F, I>>;
   constexpr bool is_optional = utils::is_optional_v<cur_arg_type>;
 
-  const auto& curfname = ctx->function_names.back();
+  const auto curfname = ctx->function_names.back();
 
   if (command_block cb(block, offset); cb.name() == custom_description_constant) {
     return parse_args<I, LI, F>(ctx, scr, block, offset + cb.size(), func_args_names, fn);
@@ -224,6 +226,7 @@ size_t system::parse_args(parse_ctx* ctx, container* scr, const command_block& b
     }
 
     if (ctx->is_ignore()) {
+      if (!func_args_names.empty()) raise_error(std::format("Argument '{}' of function '{}' produces no value", func_args_names[LI], curfname));
       if (command_block cb(block, offset + next_size); cb.empty() && LI == 0) 
         raise_error(std::format("Seems like there is no data except block that returns 'ignore_value' - it is very dangerous in this language design, function: '{}'", block.name()));
       while (ctx->pop_while_ignore()) {}
@@ -384,7 +387,7 @@ size_t system::parse_arg(parse_ctx* ctx, container* scr, const command_block& bl
   if (block.empty() && !is_optional) return 0;
   if (block.name() == custom_description_constant) return block.size();
 
-  const auto& curfname = ctx->function_names.back();
+  const auto curfname = ctx->function_names.back();
 
   set_expected_type set(ctx, override_expected.empty() ? cur_arg_type_name : override_expected);
   nest_level_changer nlc(ctx);

@@ -374,15 +374,9 @@ static ignore_value add_to(const thisctxlist& l, const any_stack &val) {
   return ignore_value{};
 }
 
-// List membership compares like `==` (and cmpeq2): floats within float_equality_epsilon and never NaN,
-// strings by content, objects with their operator== when they have one.
+// List membership compares like `==`.
 static bool list_element_equals(const stack_element& el, const any_stack& val) {
-  const auto type = val.type();
-  if (type == utils::type_name<script_float_t>())
-    return std::abs(el.get<script_float_t>() - val.view().get<script_float_t>()) < float_equality_epsilon;
-  if (type == utils::type_name<std::string_view>())
-    return el.get<std::string_view>() == val.view().get<std::string_view>();
-  return stack_values_equal(type, el.mem, val._mem);
+  return stack_values_equal(val.type(), el.mem, val._mem);
 }
 
 static size_t list_find(const std::vector<stack_element>& list, const any_stack& val) {
@@ -1412,6 +1406,7 @@ void system::init_basic_functions() {
 
     const size_t desc_start = scr->block_descs.size();
 
+    const scope_type_inference inference(ctx);
     ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
     // Dispatch the next scope-path element itself before its children.
     sys->dispatch_node(ctx, scr, nextblock);
@@ -1437,6 +1432,7 @@ void system::init_basic_functions() {
       sys->dispatch_node(ctx, scr, childchild);
 
       const auto top = ctx->top();
+      if (ctx->is_ignore()) sys->raise_error(std::format("Saved value '{}' has no value", child.name()));
 
       size_t index = scr->find_saved(child.name());
       if (index >= scr->saved.size()) {
@@ -1502,6 +1498,7 @@ void system::init_basic_functions() {
 
     sys->push_basic_function(ctx, scr, basicf::pushargvalue, index);
     if (!nextblock.empty()) {
+      const scope_type_inference inference(ctx);
       ctx->scope_stack.push_back(ctx->stack_types.size() - 1);
       sys->dispatch_node(ctx, scr, nextblock);
       sys->scope_exit(ctx, scr, 1);
@@ -1528,6 +1525,7 @@ void system::init_basic_functions() {
       sys->dispatch_node(ctx, scr, childchild);
 
       const auto top = ctx->top();
+      if (ctx->is_ignore()) sys->raise_error(std::format("Argument '{}' has no value", child.name()));
 
       // Reuse a matching argument slot before declaring one.
       size_t index = scr->find_arg(child.name());

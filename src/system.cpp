@@ -276,6 +276,8 @@ system::push_list_index_upvalue::push_list_index_upvalue(parse_ctx* ctx, const s
 
 system::push_list_index_upvalue::~push_list_index_upvalue() noexcept { ctx->list_index_upvalue = prev_id; }
 
+system::scope_type_inference::scope_type_inference(parse_ctx* ctx) noexcept : ctx(ctx), prev(ctx->scope_type_upvalue) { ctx->scope_type_upvalue = std::string_view(); }
+system::scope_type_inference::~scope_type_inference() noexcept { ctx->scope_type_upvalue = prev; }
 system::change_chain_index::change_chain_index(parse_ctx* ctx) noexcept : ctx(ctx) { ctx->prev_chaining += 2; }
 system::change_chain_index::~change_chain_index() noexcept { ctx->prev_chaining -= 2; }
 
@@ -1641,7 +1643,11 @@ size_t system::fold_block(parse_ctx* ctx, container* scr, const command_block& b
       const size_t before = ctx->stack_types.size();
       dispatch_node(ctx, scr, child);
       if (before >= ctx->stack_types.size()) raise_error(std::format("String block child '{}' does not push any value", child.name()));
-      if (ctx->is<ignore_value>()) { ctx->pop(); continue; }
+      if (ctx->is<ignore_value>()) {
+        ctx->pop();
+        if (has_condition) e.bind(skip_child);
+        continue;
+      }
       if (!ctx->is<std::string_view>()) raise_error(std::format("String block expects '{}', but child '{}' returns '{}'", utils::type_name<std::string_view>(), child.name(), ctx->top()));
       ctx->pop();
       has_value = true;

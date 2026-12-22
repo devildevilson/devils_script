@@ -193,6 +193,7 @@ if (DS_BUILD_TESTS)
     tests/typecheck.cpp
     tests/description.cpp
     tests/context_lists.cpp
+    tests/valueless.cpp
     tests/builtins.cpp
     tests/case1.cpp
     tests/introspection.cpp
